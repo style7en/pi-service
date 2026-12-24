@@ -1,6 +1,6 @@
 {
   "name": "@earendil-works/pi-service",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "OpenCode-compatible HTTP service and web UI for the Pi coding agent",

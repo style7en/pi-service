@@ -17,8 +17,8 @@ OpenCode 兼容的 HTTP 服务 + Web UI，为 [Pi coding agent](https://github.c
 编译后的 Web UI（约 88 MB，含 wasm/字体/语法词法）**不入库**，请从 [Releases](../../releases) 下载 `pi-service-web-v<版本>.zip`，解压得到 `web/` 目录，放到本仓库根目录下（与 `src/` 平级）：
 
 ```bash
-curl -LO https://github.com/style7en/pi-service/releases/download/v0.1.0/pi-service-web-v0.1.0.zip
-unzip pi-service-web-v0.1.0.zip   # 得到 web/
+curl -LO https://github.com/style7en/pi-service/releases/download/v0.1.1/pi-service-web-v0.1.1.zip
+unzip pi-service-web-v0.1.1.zip   # 得到 web/
 ```
 
 也可用 `--web-dir <dir>` 或环境变量 `PI_SERVICE_WEB_DIR` 指向其他位置。缺失时服务会提示
