@@ -86,10 +86,8 @@ function checkServicePid(pid: number): boolean {
 	const joined = parts.join(" ");
 	if (!joined.includes("index.ts")) return false;
 	if (joined.includes("packages/service")) return true;
-	if (process.platform === "win32") {
-		const self = dirname(fileURLToPath(import.meta.url)).replace(/\\/g, "/").toLowerCase();
-		return joined.replace(/\\/g, "/").toLowerCase().includes(self);
-	}
+	const self = dirname(fileURLToPath(import.meta.url)).replace(/\\/g, "/").toLowerCase();
+	if (joined.replace(/\\/g, "/").toLowerCase().includes(self)) return true;
 	try {
 		return readlinkSync(`/proc/${pid}/cwd`).endsWith("/packages/service");
 	} catch {
