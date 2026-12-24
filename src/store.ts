@@ -1,6 +1,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { type SessionInfo as PiSessionInfo, type SessionEntry, SessionManager } from "@earendil-works/pi-coding-agent";
 import { messageID, projectID, sessionID } from "./ids.ts";
+import { timingFor } from "./timings.ts";
 
 /** OpenCode renders a session list from these fields; extra fields are dropped by the client. */
 export interface OcTokens {
@@ -319,8 +320,10 @@ export function toOcMessages(record: SessionRecord): OcMessage[] {
 			}
 		}
 		const usage = message.usage ?? {};
+		const assistantID = messageID(scope, `m:${ordinal}`);
+		const timing = timingFor(assistantID);
 		lastAssistant = {
-			id: messageID(scope, `m:${ordinal}`),
+			id: assistantID,
 			type: "assistant",
 			agent: "build",
 			model: {
@@ -328,7 +331,12 @@ export function toOcMessages(record: SessionRecord): OcMessage[] {
 				providerID: message.provider ?? record.model.providerID,
 				variant: "default",
 			},
-			time: { created: stamp, completed: stamp },
+			time: {
+				created: stamp,
+				completed: stamp,
+				...(timing?.firstToken === undefined ? {} : { firstToken: timing.firstToken }),
+				...(timing?.streamed === undefined ? {} : { streamed: timing.streamed }),
+			},
 			content,
 			finish: message.stopReason === "aborted" ? "aborted" : "stop",
 			rawFinish: message.stopReason ?? "stop",

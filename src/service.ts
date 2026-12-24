@@ -12,6 +12,7 @@ import {
 import type { ServiceOptions } from "./config.ts";
 import { Hub, makeEvent } from "./hub.ts";
 import { messageID, projectID, randomID, sessionID } from "./ids.ts";
+import { recordFirstToken, recordStreamed } from "./timings.ts";
 import {
 	emptyTokens,
 	listSessions,
@@ -540,6 +541,7 @@ export class Service {
 						emit("session.text.started", { assistantMessageID, ordinal: live.textOrdinal });
 						return;
 					case "text_delta":
+						if (recordFirstToken(assistantMessageID)) emit("session.step.first-token", { assistantMessageID });
 						emit("session.text.delta", {
 							assistantMessageID,
 							ordinal: live.textOrdinal,
@@ -562,6 +564,7 @@ export class Service {
 						});
 						return;
 					case "thinking_delta":
+						if (recordFirstToken(assistantMessageID)) emit("session.step.first-token", { assistantMessageID });
 						emit("session.reasoning.delta", {
 							assistantMessageID,
 							ordinal: live.reasoningOrdinal,
@@ -674,6 +677,7 @@ export class Service {
 				};
 				const usage = full.usage ?? {};
 				const assistantMessageID = messageID(live.path || live.id, `m:${live.ordinal}`);
+				recordStreamed(assistantMessageID);
 				emit("session.step.streamed", { assistantMessageID });
 				emit("session.step.ended", {
 					assistantMessageID,
