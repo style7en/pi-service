@@ -33,11 +33,11 @@ ln -sfn ~/apps/pi-service/src/extension ~/.pi/agent/extensions/pi-service
 ## 安装命令
 
 ```bash
-cat > ~/.local/bin/pi-webui <<'EOF'
+cat > ~/.local/bin/pi-service <<'EOF'
 #!/usr/bin/env bash
 exec "$HOME/.bun/bin/bun" "$HOME/apps/pi-service/src/index.ts" "$@"
 EOF
-chmod +x ~/.local/bin/pi-webui
+chmod +x ~/.local/bin/pi-service
 ```
 
 确保 `~/.bun/bin` 和 `~/.local/bin` 在 `PATH` 中。
@@ -45,13 +45,13 @@ chmod +x ~/.local/bin/pi-webui
 ## 使用
 
 ```bash
-pi-webui start --hostname 0.0.0.0 --port 4711   # 后台启动，局域网可访问
-pi-webui status                                # 查看地址、端口、日志路径
-pi-webui url                                   # 打印 WebUI 地址
-pi-webui restart                               # 重启并沿用上次 cwd/端口
-pi-webui stop                                  # 停止
+pi-service start --hostname 0.0.0.0 --port 4711   # 后台启动，局域网可访问
+pi-service status                                # 查看地址、端口、日志路径
+pi-service url                                   # 打印 WebUI 地址
+pi-service restart                               # 重启并沿用上次 cwd/端口
+pi-service stop                                  # 停止
 ```
 
 默认无需鉴权；需要 Basic 鉴权时在启动参数中加 `--auth`（用户名 `opencode`，密码保存在
-`~/.config/pi/service.json`，`pi-webui url` 会输出带 token 的链接）。配置、PID 状态和日志
-都在 `~/.config/pi/`。也可前台调试：`pi-webui serve --port 4711`。
+`~/.config/pi/service.json`，`pi-service url` 会输出带 token 的链接）。配置、PID 状态和日志
+都在 `~/.config/pi/`。也可前台调试：`pi-service serve --port 4711`。

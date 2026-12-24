@@ -1,5 +1,5 @@
 /**
- * Background process management for `pi-webui start|stop|restart|status|url`.
+ * Background process management for `pi-service start|stop|restart|status|url`.
  * State lives in ~/.config/pi/service.state.json; logs go to ~/.config/pi/service.log.
  */
 import { spawn, spawnSync } from "node:child_process";
@@ -116,7 +116,7 @@ async function probe(options: ServiceOptions, timeoutMs = 800): Promise<boolean>
 }
 
 function printRunning(options: ServiceOptions, state?: ServiceState, verb = "running"): void {
-	console.log(`pi-webui ${verb}${state ? ` (pid ${state.pid})` : ""}`);
+	console.log(`pi-service ${verb}${state ? ` (pid ${state.pid})` : ""}`);
 	console.log(`  webui  ${signedInUrl(options)}`);
 	console.log(`  api    ${serverUrls(options).join(" ")}`);
 	console.log(`  cwd    ${options.cwd}`);
@@ -143,7 +143,7 @@ export async function startCommand(args: string[]): Promise<number> {
 			auth: existing.auth,
 		};
 		if (await probe(existingOptions)) {
-			console.log(`pi-webui is already running (pid ${existing.pid}) — ${signedInUrl(existingOptions)}`);
+			console.log(`pi-service is already running (pid ${existing.pid}) — ${signedInUrl(existingOptions)}`);
 			return 0;
 		}
 	}
@@ -175,7 +175,7 @@ export async function startCommand(args: string[]): Promise<number> {
 		if (exited) break;
 		await new Promise((done) => setTimeout(done, 250));
 	}
-	console.error(`pi-webui failed to start; see ${SERVICE_LOG_PATH}`);
+	console.error(`pi-service failed to start; see ${SERVICE_LOG_PATH}`);
 	return 1;
 }
 
@@ -184,7 +184,7 @@ export async function stopCommand(_args: string[]): Promise<number> {
 	const options = parseArgs([]);
 	const pid = state?.pid ?? listenerPid(options.port);
 	if (!pid) {
-		console.log("pi-webui is not running");
+		console.log("pi-service is not running");
 		return 0;
 	}
 	try {
@@ -206,7 +206,7 @@ export async function stopCommand(_args: string[]): Promise<number> {
 		}
 	}
 	removeState(pid);
-	console.log(`pi-webui stopped (pid ${pid})`);
+	console.log(`pi-service stopped (pid ${pid})`);
 	return 0;
 }
 
@@ -248,7 +248,7 @@ export async function statusCommand(_args: string[]): Promise<number> {
 			);
 			return 0;
 		}
-		console.log("pi-webui is stopped");
+		console.log("pi-service is stopped");
 		return 3;
 	}
 	printRunning({ ...options, hostname: state.hostname, port: state.port, cwd: state.cwd, auth: state.auth }, state);
@@ -259,7 +259,7 @@ export async function urlCommand(_args: string[]): Promise<number> {
 	const state = runningState();
 	const options = parseArgs([]);
 	if (!state && !(await probe(options))) {
-		console.error("pi-webui is not running");
+		console.error("pi-service is not running");
 		return 1;
 	}
 	const effective = state
@@ -271,12 +271,12 @@ export async function urlCommand(_args: string[]): Promise<number> {
 
 export function usage(): void {
 	console.log(`usage:
-  pi-webui start [options]    start in the background
-  pi-webui stop               stop the background instance
-  pi-webui restart [options]  stop, then start again
-  pi-webui status             show whether it is running
-  pi-webui url                print the WebUI URL
-  pi-webui serve [options]    run in the foreground
+  pi-service start [options]    start in the background
+  pi-service stop               stop the background instance
+  pi-service restart [options]  stop, then start again
+  pi-service status             show whether it is running
+  pi-service url                print the WebUI URL
+  pi-service serve [options]    run in the foreground
 
 options:
   --port <port> --hostname <addr> --cwd <dir> --auth --no-auth --password <pw>`);

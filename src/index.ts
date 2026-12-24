@@ -39,7 +39,7 @@ if (rawArgs[0] === "--help" || rawArgs[0] === "-h" || rawArgs[0] === "help") {
 }
 if (rawArgs[0] && !rawArgs[0].startsWith("-")) {
 	if (!COMMANDS.has(rawArgs[0])) {
-		console.error(`pi-webui: unknown command '${rawArgs[0]}'`);
+		console.error(`pi-service: unknown command '${rawArgs[0]}'`);
 		usage();
 		process.exit(2);
 	}

@@ -10,7 +10,7 @@ export const SERVICE_DIR = join(homedir(), ".config", "pi");
 /** Where the generated password and port are remembered, mirroring `~/.config/opencode/service.json`. */
 export const SERVICE_CONFIG_PATH = join(SERVICE_DIR, "service.json");
 
-/** PID/state of the background daemon started by `pi-webui start`. */
+/** PID/state of the background daemon started by `pi-service start`. */
 export const SERVICE_STATE_PATH = join(SERVICE_DIR, "service.state.json");
 
 /** Stdout/stderr of the background daemon. */

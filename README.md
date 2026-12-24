@@ -4,7 +4,7 @@ OpenCode 兼容的 HTTP 服务 + Web UI，为 [Pi coding agent](https://github.c
 
 - 在 Pi 进程内以扩展方式运行，`/service start|stop|status|url` 一键控制，会话启动时自动拉起
 - 提供 OpenCode 兼容的 HTTP API（`/api/session` 等）和带 Pi 品牌改造的 Web UI
-- 支持后台守护模式（`pi-webui` 命令）、Basic 鉴权、多网络接口监听
+- 支持后台守护模式（`pi-service` 命令）、Basic 鉴权、多网络接口监听
 
 ## 环境要求
 
@@ -50,17 +50,17 @@ mkdir -p ~/.pi/agent/extensions
 ln -sfn ~/apps/pi-service/src/extension ~/.pi/agent/extensions/pi-service
 ```
 
-### 安装 `pi-webui` 命令
+### 安装 `pi-service` 命令
 
 ```bash
-cat > ~/.local/bin/pi-webui <<'EOF'
+cat > ~/.local/bin/pi-service <<'EOF'
 #!/usr/bin/env bash
 exec "$HOME/.bun/bin/bun" "$HOME/apps/pi-service/src/index.ts" "$@"
 EOF
-chmod +x ~/.local/bin/pi-webui
+chmod +x ~/.local/bin/pi-service
 ```
 
-Windows 下创建 `%USERPROFILE%\.local\bin\pi-webui.cmd`：
+Windows 下创建 `%USERPROFILE%\.local\bin\pi-service.cmd`：
 
 ```bat
 @echo off
@@ -70,21 +70,21 @@ Windows 下创建 `%USERPROFILE%\.local\bin\pi-webui.cmd`：
 ## 使用
 
 ```bash
-pi-webui start --hostname 0.0.0.0 --port 4711   # 后台启动，局域网可访问
-pi-webui status                                # 查看地址、端口、日志路径
-pi-webui url                                   # 打印 WebUI 地址
-pi-webui restart                               # 重启并沿用上次 cwd/端口
-pi-webui stop                                  # 停止
+pi-service start --hostname 0.0.0.0 --port 4711   # 后台启动，局域网可访问
+pi-service status                                # 查看地址、端口、日志路径
+pi-service url                                   # 打印 WebUI 地址
+pi-service restart                               # 重启并沿用上次 cwd/端口
+pi-service stop                                  # 停止
 ```
 
 在 Pi 会话内：`/service start [port] | stop | status | url`
 
-前台调试：`pi-webui serve --port 4711`
+前台调试：`pi-service serve --port 4711`
 
 ## 鉴权
 
 默认无需鉴权。启动时加 `--auth` 启用 Basic 鉴权（用户名 `opencode`，密码保存在
-`~/.config/pi/service.json`），`pi-webui url` 会输出带 token 的链接。
+`~/.config/pi/service.json`），`pi-service url` 会输出带 token 的链接。
 
 配置、PID 状态和日志都在 `~/.config/pi/`（Windows 首次使用需手动创建该目录）。
 
@@ -94,7 +94,7 @@ pi-webui stop                                  # 停止
 pi-service/
 ├── src/
 │   ├── extension/index.ts   # Pi 扩展入口（/service 命令、自动启停）
-│   ├── index.ts             # pi-webui CLI 入口
+│   ├── index.ts             # pi-service CLI 入口
 │   ├── server.ts / api.ts   # HTTP 服务与 OpenCode 兼容 API
 │   ├── service.ts           # Pi SDK 会话编排
 │   ├── daemon.ts            # 后台进程管理（start/stop/status）
@@ -105,8 +105,8 @@ pi-service/
 
 ## 已知问题
 
-- `pi-webui stop` 依赖 Linux `/proc` 识别进程，Windows 上可能无法结束守护进程；
-  可用 `taskkill /PID <pid> /F`（pid 见 `pi-webui status`）
+- `pi-service stop` 依赖 Linux `/proc` 识别进程，Windows 上可能无法结束守护进程；
+  可用 `taskkill /PID <pid> /F`（pid 见 `pi-service status`）
 - Windows 首次使用需手动创建 `~/.config/pi/` 目录
 
 ## Third-party notices

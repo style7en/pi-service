@@ -20,7 +20,6 @@
     "extensions": ["./src/extension/index.ts"]
   },
   "bin": {
-    "pi-webui": "./src/index.ts",
     "pi-service": "./src/index.ts"
   },
   "scripts": {
