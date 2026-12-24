@@ -1,0 +1,36 @@
+{
+  "name": "@earendil-works/pi-service",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode-compatible HTTP service and web UI for the Pi coding agent",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/style7en/pi-service.git"
+  },
+  "keywords": [
+    "pi",
+    "pi-package",
+    "pi-extension",
+    "opencode",
+    "webui"
+  ],
+  "pi": {
+    "extensions": ["./src/extension/index.ts"]
+  },
+  "bin": {
+    "pi-webui": "./src/index.ts",
+    "pi-service": "./src/index.ts"
+  },
+  "scripts": {
+    "start": "bun src/index.ts serve",
+    "build": "echo \"@earendil-works/pi-service runs from source with bun; nothing to build\" && exit 0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}

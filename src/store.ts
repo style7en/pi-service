@@ -1,0 +1,367 @@
+import { readFileSync, statSync } from "node:fs";
+import { type SessionInfo as PiSessionInfo, type SessionEntry, SessionManager } from "@earendil-works/pi-coding-agent";
+import { messageID, projectID, sessionID } from "./ids.ts";
+
+/** OpenCode renders a session list from these fields; extra fields are dropped by the client. */
+export interface OcTokens {
+	input: number;
+	output: number;
+	reasoning: number;
+	cache: { read: number; write: number };
+}
+
+export interface OcSession {
+	id: string;
+	projectID: string;
+	agent: string;
+	model: { id: string; providerID: string; variant: string };
+	cost: number;
+	tokens: OcTokens;
+	time: { created: number; updated: number; busy?: number; idle?: number };
+	title: string;
+	location: { directory: string };
+	outcome?: "succeeded" | "failed" | "interrupted";
+	parentID?: string;
+}
+
+export interface OcMessage {
+	id: string;
+	type: "user" | "assistant" | "idle";
+	time: Record<string, number>;
+	text?: string;
+	agent?: string;
+	model?: { id: string; providerID: string; variant: string };
+	content?: unknown[];
+	finish?: string;
+	rawFinish?: string;
+	cost?: number;
+	tokens?: OcTokens;
+	outcome?: string;
+}
+
+export interface SessionRecord {
+	path: string;
+	id: string;
+	cwd: string;
+	name?: string;
+	created: number;
+	modified: number;
+	entries: SessionEntry[];
+	/** Rendered (user/assistant) message count, used to keep live message ids aligned with stored ones. */
+	rendered: number;
+	tokens: OcTokens;
+	cost: number;
+	model: { id: string; providerID: string; variant: string };
+	title: string;
+	lastAssistantText?: string;
+}
+
+export const emptyTokens = (): OcTokens => ({ input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } });
+
+function addTokens(
+	total: OcTokens,
+	usage?: {
+		input?: number;
+		output?: number;
+		reasoning?: number;
+		cacheRead?: number;
+		cacheWrite?: number;
+		cost?: { total?: number };
+	},
+) {
+	if (!usage) return;
+	total.input += usage.input ?? 0;
+	total.output += usage.output ?? 0;
+	total.reasoning += usage.reasoning ?? 0;
+	total.cache.read += usage.cacheRead ?? 0;
+	total.cache.write += usage.cacheWrite ?? 0;
+}
+
+function textOf(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.map((part) => {
+			const item = part as { type?: string; text?: string };
+			return item?.type === "text" && typeof item.text === "string" ? item.text : "";
+		})
+		.filter(Boolean)
+		.join("\n");
+}
+
+/** Reads one session file and turns it into the summary the API needs. */
+export function readSession(path: string, fallbackCwd = ""): SessionRecord | undefined {
+	let entries: SessionEntry[];
+	let header: { id?: string; cwd?: string; timestamp?: string } | undefined;
+	let storedName: string | undefined;
+	try {
+		const manager = SessionManager.open(path);
+		entries = manager.getBranch();
+		header = manager.getHeader() as { id?: string; cwd?: string; timestamp?: string } | undefined;
+		storedName = manager.getSessionName();
+		if (!header?.id) header = (entries[0] as never as { id?: string; cwd?: string; timestamp?: string }) ?? undefined;
+	} catch {
+		return undefined;
+	}
+	const stat = statSync(path);
+	const tokens = emptyTokens();
+	let cost = 0;
+	let model = { id: "unknown", providerID: "unknown", variant: "default" };
+	let name: string | undefined = storedName;
+	let firstUser = "";
+	let lastAssistantText: string | undefined;
+	let rendered = 0;
+
+	for (const entry of entries) {
+		if (entry.type === "session_info") name = entry.name ?? name;
+		if (entry.type === "model_change") model = { id: entry.modelId, providerID: entry.provider, variant: "default" };
+		if (entry.type === "usage") {
+			addTokens(tokens, entry.usage as never);
+			cost += (entry.usage as { cost?: { total?: number } }).cost?.total ?? 0;
+		}
+		if (entry.type === "compaction" && entry.usage) {
+			addTokens(tokens, entry.usage as never);
+			cost += (entry.usage as unknown as { cost?: { total?: number } }).cost?.total ?? 0;
+		}
+		if (entry.type !== "message") continue;
+		const message = entry.message as {
+			role: string;
+			content?: unknown;
+			timestamp?: number | string;
+			usage?: unknown;
+		};
+		if (message.role === "user") {
+			rendered++;
+			if (!firstUser) firstUser = textOf(message.content);
+		} else if (message.role === "assistant") {
+			rendered++;
+			addTokens(tokens, message.usage as never);
+			cost += (message.usage as { cost?: { total?: number } })?.cost?.total ?? 0;
+			const provider = (message as { provider?: string }).provider;
+			const modelId = (message as { model?: string }).model;
+			if (provider && modelId) model = { id: modelId, providerID: provider, variant: "default" };
+			const text = textOf(message.content);
+			if (text) lastAssistantText = text;
+		}
+	}
+
+	const created = header?.timestamp ? Date.parse(header.timestamp) : stat.birthtimeMs;
+	return {
+		path,
+		id: header?.id ?? "",
+		cwd: (header?.cwd as string) || fallbackCwd || "",
+		name,
+		created: Number.isFinite(created) ? created : stat.birthtimeMs,
+		modified: stat.mtimeMs,
+		entries,
+		rendered,
+		tokens,
+		cost,
+		model,
+		title: name?.trim() || firstUser.trim().split("\n")[0].slice(0, 80) || "New session",
+		lastAssistantText,
+	};
+}
+
+export function toOcSession(
+	record: SessionRecord,
+	options?: { id?: string; busy?: boolean; parentID?: string },
+): OcSession {
+	return {
+		id: options?.id ?? sessionID(record.id),
+		projectID: projectID(record.cwd),
+		agent: "build",
+		model: record.model,
+		cost: record.cost,
+		tokens: record.tokens,
+		time: {
+			created: record.created,
+			updated: record.modified,
+			...(options?.busy ? { busy: Date.now() } : {}),
+		},
+		title: record.title,
+		location: { directory: record.cwd },
+		outcome: "succeeded",
+		...(options?.parentID ? { parentID: options.parentID } : {}),
+	};
+}
+
+interface ToolContent {
+	type: "tool";
+	id: string;
+	name: string;
+	executed: boolean;
+	state: { status: string; input?: unknown; content?: unknown[]; metadata?: Record<string, unknown>; error?: unknown };
+	time: { created: number; ran?: number; completed?: number };
+}
+
+/** Converts stored Pi entries into the newest-first message list the web UI expects. */
+export function toOcMessages(record: SessionRecord): OcMessage[] {
+	const scope = record.path;
+	const out: OcMessage[] = [];
+	let ordinal = 0;
+	let lastAssistant: OcMessage | undefined;
+	let tools = new Map<string, ToolContent>();
+
+	for (const entry of record.entries) {
+		if (entry.type === "model_change") continue;
+		if (entry.type === "compaction") {
+			out.push({
+				id: messageID(scope, `compact:${entry.id}`),
+				type: "assistant",
+				agent: "build",
+				time: { created: Date.parse(entry.timestamp), completed: Date.parse(entry.timestamp) },
+				content: [{ type: "text", text: `Context compacted (${entry.tokensBefore} tokens before).` }],
+				finish: "stop",
+				rawFinish: "stop",
+				cost: 0,
+				tokens: emptyTokens(),
+			});
+			continue;
+		}
+		if (entry.type !== "message") continue;
+		const message = entry.message as {
+			role: string;
+			content?: unknown;
+			timestamp?: number | string;
+			usage?: {
+				input?: number;
+				output?: number;
+				reasoning?: number;
+				cacheRead?: number;
+				cacheWrite?: number;
+				cost?: { total?: number };
+			};
+			provider?: string;
+			model?: string;
+			stopReason?: string;
+			errorMessage?: string;
+			thinkingLevel?: string;
+		};
+		const created =
+			typeof message.timestamp === "number"
+				? message.timestamp
+				: Date.parse(String(message.timestamp ?? entry.timestamp));
+		const stamp = Number.isFinite(created) ? created : Date.parse(entry.timestamp);
+
+		if (message.role === "user") {
+			ordinal++;
+			lastAssistant = undefined;
+			tools = new Map();
+			out.push({
+				id: messageID(scope, `m:${ordinal}`),
+				type: "user",
+				time: { created: stamp },
+				text: textOf(message.content),
+			});
+			continue;
+		}
+
+		if (message.role === "toolResult") {
+			const callId = (message as { toolCallId?: string }).toolCallId ?? "";
+			const tool = tools.get(callId);
+			if (tool) {
+				const failed = Boolean((message as { isError?: boolean }).isError);
+				const text = textOf((message as { content?: unknown }).content);
+				tool.state.status = failed ? "error" : "completed";
+				if (failed) tool.state.error = { type: "tool_error", message: text || `${tool.name} failed` };
+				else tool.state.content = [{ type: "text", text }];
+				tool.time.completed = stamp;
+			}
+			continue;
+		}
+
+		if (message.role === "bashExecution") {
+			const command = (message as { command?: string }).command ?? "";
+			const output =
+				textOf((message as { content?: unknown }).content) || String((message as { output?: string }).output ?? "");
+			const tool: ToolContent = {
+				type: "tool",
+				id: messageID(scope, `bash:${entry.id}`),
+				name: "bash",
+				executed: false,
+				state: { status: "completed", input: { command }, content: [{ type: "text", text: output }] },
+				time: { created: stamp, completed: stamp },
+			};
+			if (lastAssistant?.content) (lastAssistant.content as unknown[]).push(tool);
+			continue;
+		}
+
+		if (message.role !== "assistant") continue;
+		ordinal++;
+		const content: unknown[] = [];
+		const parts = Array.isArray(message.content) ? (message.content as Array<Record<string, unknown>>) : [];
+		for (const part of parts) {
+			if (part.type === "text") {
+				content.push({ type: "text", text: String(part.text ?? "") });
+				continue;
+			}
+			if (part.type === "thinking") {
+				content.push({
+					type: "reasoning",
+					text: String(part.thinking ?? ""),
+					native: { reasoningField: String(part.thinkingSignature ?? "thinking") },
+					time: { created: stamp, completed: stamp },
+				});
+				continue;
+			}
+			if (part.type === "toolCall") {
+				const tool: ToolContent = {
+					type: "tool",
+					id: String(part.id ?? `${entry.id}-${content.length}`),
+					name: String(part.name ?? "tool"),
+					executed: false,
+					state: { status: "running", input: part.arguments ?? {}, metadata: {} },
+					time: { created: stamp },
+				};
+				content.push(tool);
+				tools.set(tool.id, tool);
+			}
+		}
+		const usage = message.usage ?? {};
+		lastAssistant = {
+			id: messageID(scope, `m:${ordinal}`),
+			type: "assistant",
+			agent: "build",
+			model: {
+				id: message.model ?? record.model.id,
+				providerID: message.provider ?? record.model.providerID,
+				variant: "default",
+			},
+			time: { created: stamp, completed: stamp },
+			content,
+			finish: message.stopReason === "aborted" ? "aborted" : "stop",
+			rawFinish: message.stopReason ?? "stop",
+			cost: usage.cost?.total ?? 0,
+			tokens: {
+				input: usage.input ?? 0,
+				output: usage.output ?? 0,
+				reasoning: usage.reasoning ?? 0,
+				cache: { read: usage.cacheRead ?? 0, write: usage.cacheWrite ?? 0 },
+			},
+		};
+		out.push(lastAssistant);
+	}
+
+	out.push({
+		id: messageID(scope, "idle"),
+		type: "idle",
+		time: { created: record.modified },
+		outcome: "succeeded",
+	});
+	return out.reverse();
+}
+
+/** All stored sessions, newest first. */
+export async function listSessions(sessionDir?: string): Promise<PiSessionInfo[]> {
+	const list = sessionDir ? await SessionManager.listAll(sessionDir) : await SessionManager.listAll();
+	return list.sort((a, b) => b.modified.getTime() - a.modified.getTime());
+}
+
+export function readSessionByPath(path: string): SessionRecord | undefined {
+	try {
+		return readFileSync(path, "utf8").length === 0 ? undefined : readSession(path);
+	} catch {
+		return undefined;
+	}
+}

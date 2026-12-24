@@ -1,0 +1,5 @@
+node_modules/
+# Built web UI; download it from GitHub Releases instead of committing it.
+web/
+*.log
+.DS_Store

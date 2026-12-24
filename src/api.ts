@@ -1,0 +1,661 @@
+import { execFileSync } from "node:child_process";
+import type { Dirent } from "node:fs";
+import { createReadStream, existsSync, readdirSync, statSync } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { basename, join, relative, resolve } from "node:path";
+import type { ServiceOptions } from "./config.ts";
+import { projectID } from "./ids.ts";
+import type { Service } from "./service.ts";
+
+export interface Ctx {
+	service: Service;
+	options: ServiceOptions;
+	started: number;
+	version: string;
+}
+
+type Result = unknown | undefined;
+
+const location = (directory: string) => ({ directory });
+
+/** Resolve an OpenCode `location[directory]` deepObject query parameter. */
+function requestDirectory(ctx: Ctx, url?: URL): string {
+	return url?.searchParams.get("location[directory]") || ctx.options.cwd;
+}
+
+function now() {
+	return Date.now();
+}
+
+const vcsCache = new Map<string, { at: number; info: unknown }>();
+
+/** Best-effort git info for a location; the web UI always dereferences `branch`, so it is never null. */
+function vcsInfo(directory: string): { provider?: string; branch: Record<string, string> } {
+	const cached = vcsCache.get(directory);
+	if (cached && Date.now() - cached.at < 5000) return cached.info as never;
+	let info: { provider?: string; branch: Record<string, string> } = { branch: {} };
+	try {
+		const current = execFileSync("git", ["-C", directory, "rev-parse", "--abbrev-ref", "HEAD"], {
+			encoding: "utf8",
+		}).trim();
+		if (current) info = { provider: "git", branch: { current } };
+	} catch {
+		info = { branch: {} };
+	}
+	vcsCache.set(directory, { at: Date.now(), info });
+	return info;
+}
+
+function modelItem(model: ReturnType<Service["models"]>[number]) {
+	const m = model as never as {
+		id: string;
+		name?: string;
+		provider: string;
+		baseUrl?: string;
+		api?: string;
+		input?: string[];
+		contextWindow?: number;
+		maxTokens?: number;
+		reasoning?: boolean;
+		cost?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number };
+		thinkingLevelMap?: Record<string, unknown>;
+	};
+	return {
+		id: m.id,
+		modelID: m.id,
+		providerID: m.provider,
+		type: "chat",
+		name: m.name ?? m.id,
+		package: "@opencode/ai/providers/openai-compatible",
+		settings: { baseURL: m.baseUrl ?? "", provider: m.provider },
+		capabilities: {
+			tools: true,
+			input: m.input ?? ["text"],
+			output: ["text"],
+			temperature: true,
+		},
+		variants: Object.keys(m.thinkingLevelMap ?? { medium: "medium" })
+			.filter((level) => (m.thinkingLevelMap as Record<string, unknown>)?.[level] !== null)
+			.map((level) => ({ id: level, settings: { reasoningEffort: level } })),
+		time: { released: 0 },
+		cost: [
+			{
+				input: m.cost?.input ?? 0,
+				output: m.cost?.output ?? 0,
+				cache: { read: m.cost?.cacheRead ?? 0, write: m.cost?.cacheWrite ?? 0 },
+			},
+		],
+		status: "active",
+		enabled: true,
+		limit: { context: m.contextWindow ?? 128000, output: m.maxTokens ?? 8192 },
+	};
+}
+
+function providerItems(service: Service) {
+	const byProvider = new Map<string, { id: string; name: string; baseUrl?: string }>();
+	for (const model of service.models()) {
+		const m = model as never as { provider: string; baseUrl?: string };
+		if (!byProvider.has(m.provider))
+			byProvider.set(m.provider, { id: m.provider, name: m.provider, baseUrl: m.baseUrl });
+	}
+	return [...byProvider.values()].map((provider) => ({
+		id: provider.id,
+		name: provider.name,
+		activation: "enabled",
+		package: "@opencode/ai/providers/openai-compatible",
+		settings: { baseURL: provider.baseUrl ?? "", apiKey: "" },
+	}));
+}
+
+function fsEntries(directory: string, limit = 500) {
+	const out: Array<{ path: string; type: "file" | "directory" }> = [];
+	for (const entry of readdirSync(directory, { withFileTypes: true })) {
+		if (entry.name.startsWith(".git") || entry.name === "node_modules") continue;
+		out.push({
+			path: relative(directory, join(directory, entry.name)) || entry.name,
+			type: entry.isDirectory() ? "directory" : "file",
+		});
+		if (out.length >= limit) break;
+	}
+	return out.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+function findFiles(root: string, query: string, limit = 200) {
+	const out: Array<{ path: string; type: "file" | "directory" }> = [];
+	const needle = query.toLowerCase();
+	const stack = [root];
+	while (stack.length && out.length < limit) {
+		const dir = stack.pop() as string;
+		let entries: Dirent[];
+		try {
+			entries = readdirSync(dir, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		for (const entry of entries) {
+			if (entry.name === "node_modules" || entry.name === ".git") continue;
+			const full = join(dir, entry.name);
+			if (entry.isDirectory()) stack.push(full);
+			else if (entry.name.toLowerCase().includes(needle)) out.push({ path: relative(root, full), type: "file" });
+			if (out.length >= limit) break;
+		}
+	}
+	return out;
+}
+
+async function readBody(request: IncomingMessage): Promise<Record<string, unknown>> {
+	const chunks: Buffer[] = [];
+	for await (const chunk of request) chunks.push(chunk as Buffer);
+	if (!chunks.length) return {};
+	try {
+		return JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+	} catch {
+		return {};
+	}
+}
+
+function dataUriToImage(uri: string): { type: "image"; data: string; mimeType: string } | undefined {
+	const match = /^data:([^;]+);base64,(.*)$/.exec(uri);
+	if (!match) return undefined;
+	return { type: "image", data: match[2], mimeType: match[1] };
+}
+
+export const routes: Array<{
+	method: string;
+	path: string;
+	handle: (
+		ctx: Ctx,
+		params: Record<string, string>,
+		url: URL,
+		body: Record<string, unknown>,
+		request: IncomingMessage,
+		response: ServerResponse,
+	) => Result | Promise<Result>;
+}> = [
+	{
+		method: "GET",
+		path: "/api/info",
+		handle: (ctx) => ({
+			version: ctx.version,
+			pid: process.pid,
+			hostname: ctx.options.hostname,
+			urls: [`http://${ctx.options.hostname}:${ctx.options.port}`],
+			paths: { tmp: ctx.options.cwd },
+			capabilities: {},
+		}),
+	},
+	{
+		method: "GET",
+		path: "/api/session",
+		handle: async (ctx, _params, url) => {
+			const search = url.searchParams.get("search");
+			const parentID = url.searchParams.get("parentID");
+			const directory = url.searchParams.get("directory");
+			let list = await ctx.service.list();
+			if (search) list = list.filter((item) => item.title.toLowerCase().includes(search.toLowerCase()));
+			// The client asks for root sessions with `parentID=null`, which arrives as the literal string "null".
+			if (parentID === "null") list = list.filter((item) => !item.parentID);
+			else if (parentID) list = list.filter((item) => item.parentID === parentID);
+			if (directory) list = list.filter((item) => item.location.directory === directory);
+			const limit = Number(url.searchParams.get("limit") ?? 50);
+			return { data: Number.isFinite(limit) ? list.slice(0, limit) : list, cursor: {} };
+		},
+	},
+	{
+		method: "POST",
+		path: "/api/session",
+		handle: async (ctx, _params, _url, body) => {
+			const directory = (body.location as { directory?: string } | undefined)?.directory ?? ctx.options.cwd;
+			const session = await ctx.service.create({
+				id: typeof body.id === "string" ? body.id : undefined,
+				directory,
+				title: typeof body.title === "string" ? body.title : undefined,
+				model: body.model as { id: string; providerID: string } | undefined,
+			});
+			return { data: session };
+		},
+	},
+	{ method: "GET", path: "/api/session/active", handle: (ctx) => ({ data: ctx.service.active() }) },
+	{
+		method: "GET",
+		path: "/api/session/:sessionID",
+		handle: async (ctx, params, _url, _body, _request, response) => {
+			const session = await ctx.service.get(params.sessionID);
+			if (session) return { data: session };
+			response.writeHead(404, { "content-type": "application/json" });
+			response.end(
+				JSON.stringify({ _tag: "SessionNotFoundError", sessionID: params.sessionID, message: "session not found" }),
+			);
+			return undefined;
+		},
+	},
+	{
+		method: "PATCH",
+		path: "/api/session/:sessionID",
+		handle: async (ctx, params, _url, body) => {
+			if (typeof body.title === "string") await ctx.service.rename(params.sessionID, body.title);
+			const session = await ctx.service.get(params.sessionID);
+			return session ? { data: session } : undefined;
+		},
+	},
+	{
+		method: "DELETE",
+		path: "/api/session/:sessionID",
+		handle: async (ctx, params) => ({ data: await ctx.service.remove(params.sessionID) }),
+	},
+	{
+		method: "GET",
+		path: "/api/session/:sessionID/message",
+		handle: async (ctx, params, url) => {
+			const messages = await ctx.service.messages(params.sessionID);
+			if (!messages) return { data: [], cursor: {} };
+			// OpenCode stores oldest first; Pi sessions are rendered newest first unless the caller asks for asc.
+			const order = url.searchParams.get("order") === "asc" ? "asc" : "desc";
+			const ordered = order === "asc" ? [...messages].reverse() : messages;
+			const limit = Number(url.searchParams.get("limit") ?? 0);
+			return { data: Number.isFinite(limit) && limit > 0 ? ordered.slice(0, limit) : ordered, cursor: {} };
+		},
+	},
+	{
+		method: "GET",
+		path: "/api/session/:sessionID/message/:messageID",
+		handle: async (ctx, params) => {
+			const messages = (await ctx.service.messages(params.sessionID)) ?? [];
+			return { data: messages.find((item) => item.id === params.messageID) ?? null };
+		},
+	},
+	{
+		method: "GET",
+		path: "/api/session/:sessionID/inbox",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
+	},
+	{
+		method: "POST",
+		path: "/api/session/:sessionID/prompt",
+		handle: async (ctx, params, _url, body) => {
+			const text = String(body.text ?? "");
+			const files = Array.isArray(body.files) ? (body.files as Array<{ uri?: string }>) : [];
+			const images = files.map((file) => (file.uri ? dataUriToImage(file.uri) : undefined)).filter(Boolean) as never;
+			const inputID = typeof body.id === "string" && /^msg_/.test(body.id) ? body.id : undefined;
+			const result = await ctx.service.prompt(params.sessionID, text, images, inputID);
+			return {
+				data: {
+					id: result.inboxID,
+					inboxID: result.inboxID,
+					sessionID: params.sessionID,
+					time: { created: Date.now() },
+					type: "user",
+					delivery: "steer",
+					payload: { text },
+				},
+			};
+		},
+	},
+	{
+		method: "POST",
+		path: "/api/session/:sessionID/interrupt",
+		handle: async (ctx, params) => ({ data: await ctx.service.abort(params.sessionID) }),
+	},
+	{
+		method: "POST",
+		path: "/api/session/:sessionID/compact",
+		handle: async (ctx, params) => ({ data: await ctx.service.compact(params.sessionID) }),
+	},
+	{
+		method: "POST",
+		path: "/api/session/:sessionID/model",
+		handle: async (ctx, params, _url, body) => {
+			const providerID = String(
+				body.providerID ?? (body.model as { providerID?: string } | undefined)?.providerID ?? "",
+			);
+			const modelID = String(body.modelID ?? (body.model as { id?: string } | undefined)?.id ?? "");
+			return { data: await ctx.service.setModel(params.sessionID, providerID, modelID) };
+		},
+	},
+	{ method: "POST", path: "/api/session/:sessionID/agent", handle: () => ({ data: true }) },
+	{ method: "POST", path: "/api/session/:sessionID/background", handle: () => ({ data: true }) },
+	{
+		method: "GET",
+		path: "/api/session/:sessionID/context",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
+	},
+	{
+		method: "GET",
+		path: "/api/session/:sessionID/diff",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
+	},
+	{
+		method: "GET",
+		path: "/api/session/:sessionID/permission",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
+	},
+	{ method: "POST", path: "/api/session/:sessionID/permission/:requestID/reply", handle: () => ({ data: true }) },
+	{ method: "GET", path: "/api/event", handle: async () => undefined },
+	{
+		method: "GET",
+		path: "/api/project",
+		handle: async (ctx) => {
+			const seen = new Map<string, number>();
+			for (const session of await ctx.service.list()) {
+				const directory = session.location.directory;
+				if (!directory) continue;
+				seen.set(directory, Math.max(seen.get(directory) ?? 0, session.time.updated));
+			}
+			if (!seen.size) seen.set(ctx.options.cwd, now());
+			return [...seen.entries()].map(([directory, active]) => ({
+				id: projectID(directory),
+				canonical: directory,
+				time: { created: active, updated: active, active },
+				sandboxes: [],
+			}));
+		},
+	},
+	{
+		method: "GET",
+		path: "/api/location",
+		handle: (ctx, _params, url) => {
+			const directory = requestDirectory(ctx, url);
+			return {
+				directory,
+				project: { id: projectID(directory), directory, canonical: directory },
+			};
+		},
+	},
+	{
+		method: "GET",
+		path: "/api/provider",
+		handle: (ctx, _params, url) => ({
+			location: location(requestDirectory(ctx, url)),
+			data: providerItems(ctx.service),
+		}),
+	},
+	{
+		method: "GET",
+		path: "/api/model",
+		handle: (ctx, _params, url) => ({
+			location: location(requestDirectory(ctx, url)),
+			data: ctx.service.models().map(modelItem),
+		}),
+	},
+	{
+		method: "GET",
+		path: "/api/model/default",
+		handle: (ctx, _params, url) => {
+			const models = ctx.service.models();
+			const ref = ctx.service.defaultModelRef();
+			const model = models.find((item) => item.id === ref.id && item.provider === ref.providerID) ?? models[0];
+			return { location: location(requestDirectory(ctx, url)), data: model ? modelItem(model) : null };
+		},
+	},
+	{
+		method: "GET",
+		path: "/api/agent",
+		handle: (ctx, _params, url) => ({
+			location: location(requestDirectory(ctx, url)),
+			data: [
+				{
+					id: "build",
+					name: "Build",
+					description: "Pi coding agent: reads files, edits code and runs commands.",
+					mode: "primary",
+					hidden: false,
+					request: { settings: {}, headers: {}, body: {} },
+					permissions: [{ action: "*", resource: "*", effect: "allow" }],
+				},
+			],
+		}),
+	},
+	{ method: "GET", path: "/api/config", handle: () => [] },
+	{
+		method: "GET",
+		path: "/api/config/shell",
+		handle: () => [
+			{ path: process.env.SHELL ?? "/bin/bash", name: basename(process.env.SHELL ?? "/bin/bash"), acceptable: true },
+		],
+	},
+	{
+		method: "GET",
+		path: "/api/command",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
+	},
+	{
+		method: "GET",
+		path: "/api/mcp",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
+	},
+	{
+		method: "GET",
+		path: "/api/plugin",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
+	},
+	{
+		method: "GET",
+		path: "/api/integration",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
+	},
+	{
+		method: "GET",
+		path: "/api/reference",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
+	},
+	{
+		method: "GET",
+		path: "/api/form",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
+	},
+	{ method: "GET", path: "/api/credential", handle: () => ({ data: [] }) },
+	{
+		method: "GET",
+		path: "/api/permission/request",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
+	},
+	{ method: "GET", path: "/api/permission/saved", handle: () => ({ data: [] }) },
+	{
+		method: "GET",
+		path: "/api/experimental/usage/limits",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: null }),
+	},
+	{
+		method: "GET",
+		path: "/api/vcs",
+		handle: (ctx, _params, url) => ({
+			location: location(requestDirectory(ctx, url)),
+			data: vcsInfo(requestDirectory(ctx, url)),
+		}),
+	},
+	{
+		method: "GET",
+		path: "/api/vcs/status",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
+	},
+	{
+		method: "GET",
+		path: "/api/vcs/diff",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
+	},
+	{
+		method: "GET",
+		path: "/api/vcs/branch",
+		handle: (ctx, _params, url) => ({
+			location: location(requestDirectory(ctx, url)),
+			data: { data: [], cursor: {} },
+		}),
+	},
+	{ method: "GET", path: "/api/worktree", handle: () => [] },
+	{
+		method: "GET",
+		path: "/api/skill",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
+	},
+	{
+		method: "GET",
+		path: "/api/shell",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
+	},
+	{
+		method: "GET",
+		path: "/api/mcp/resource",
+		handle: (ctx, _params, url) => ({
+			location: location(requestDirectory(ctx, url)),
+			data: { resources: [], templates: [] },
+		}),
+	},
+	{ method: "GET", path: "/api/experimental/job", handle: () => ({ data: [] }) },
+	{
+		method: "GET",
+		path: "/api/websearch/provider",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
+	},
+	{
+		method: "GET",
+		path: "/api/session/:sessionID/form",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
+	},
+	{ method: "POST", path: "/api/session/:sessionID/view", handle: () => ({ data: true }) },
+	{ method: "DELETE", path: "/api/session/:sessionID/inbox/:inboxID", handle: () => ({ data: true }) },
+	{ method: "PATCH", path: "/api/session/:sessionID/inbox/:inboxID", handle: () => ({ data: true }) },
+	{
+		method: "POST",
+		path: "/api/session/:sessionID/fork",
+		handle: async (ctx, params) => {
+			const session = await ctx.service.get(params.sessionID);
+			const fork = await ctx.service.create({
+				directory: session?.location.directory ?? ctx.options.cwd,
+				title: session ? `${session.title} (fork)` : undefined,
+			});
+			return { data: fork };
+		},
+	},
+	{
+		method: "POST",
+		path: "/api/session/:sessionID/command",
+		handle: async (ctx, params, _url, body) => {
+			const name = String(body.name ?? "");
+			const text = String(body.text ?? "");
+			await ctx.service.prompt(params.sessionID, text ? `/${name} ${text}` : `/${name}`);
+			return { data: { type: "user", payload: { text }, delivery: "steer" } };
+		},
+	},
+	{
+		method: "POST",
+		path: "/api/session/:sessionID/shell",
+		handle: async (ctx, params, _url, body) => {
+			await ctx.service.shell(params.sessionID, String(body.command ?? ""));
+			return { data: { type: "shell", command: String(body.command ?? "") } };
+		},
+	},
+	{
+		method: "POST",
+		path: "/api/location/reload",
+		handle: (ctx, _params, url) => ({
+			location: location(requestDirectory(ctx, url)),
+			data: { directory: ctx.options.cwd },
+		}),
+	},
+	{
+		method: "PATCH",
+		path: "/api/project/:projectID",
+		handle: (ctx, params, _url, body) => ({
+			data: {
+				id: params.projectID,
+				canonical: ctx.options.cwd,
+				time: { created: now(), updated: now(), active: now() },
+				sandboxes: [],
+				...(body as object),
+			},
+		}),
+	},
+	{ method: "POST", path: "/api/experimental/fs/write", handle: () => ({ data: true }) },
+	{ method: "POST", path: "/api/experimental/fs/watch", handle: () => ({ data: true }) },
+	{ method: "DELETE", path: "/api/experimental/fs/watch", handle: () => ({ data: true }) },
+	{
+		method: "POST",
+		path: "/api/experimental/session/:sessionID/wait",
+		handle: async (ctx, params) => ({ data: await ctx.service.wait(params.sessionID) }),
+	},
+	{
+		method: "GET",
+		path: "/api/experimental/session/:sessionID/context/usage",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: null }),
+	},
+	{
+		method: "GET",
+		path: "/api/experimental/session/:sessionID/export",
+		handle: async (ctx, params) => ({ data: (await ctx.service.messages(params.sessionID)) ?? [] }),
+	},
+	{
+		method: "GET",
+		path: "/api/experimental/flag",
+		handle: (ctx, _p, url) => ({
+			location: location(url.searchParams.get("location[directory]") || ctx.options.cwd),
+			data: {},
+		}),
+	},
+	{
+		method: "GET",
+		path: "/api/experimental/media/:hash",
+		handle: (_ctx, _p, _u, _b, _r, response) => {
+			response.writeHead(404);
+			response.end();
+			return undefined;
+		},
+	},
+	{ method: "POST", path: "/api/plugin/check", handle: () => ({ data: [] }) },
+	{ method: "POST", path: "/api/plugin/update", handle: () => ({ data: [] }) },
+	{ method: "GET", path: "/api/experimental/automation", handle: () => ({ data: [] }) },
+	{ method: "GET", path: "/api/experimental/secret", handle: () => ({ data: [] }) },
+	{ method: "PUT", path: "/api/experimental/secret", handle: () => ({ data: true }) },
+	{ method: "DELETE", path: "/api/experimental/secret", handle: () => ({ data: true }) },
+	{ method: "GET", path: "/api/pty", handle: () => ({ data: [] }) },
+	{ method: "POST", path: "/api/rpc/:rpcID/:method", handle: () => ({ data: null }) },
+	{ method: "POST", path: "/api/worktree/refresh", handle: () => ({ data: true }) },
+	{
+		method: "GET",
+		path: "/api/experimental/session/:sessionID/terminal",
+		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
+	},
+	{ method: "POST", path: "/api/experimental/session/:sessionID/terminal", handle: () => ({ data: null }) },
+	{ method: "GET", path: "/api/experimental/session/:sessionID/log", handle: () => ({ data: [] }) },
+	{ method: "GET", path: "/api/experimental/session/stats", handle: () => ({ data: null }) },
+	{ method: "POST", path: "/api/experimental/generate/decisions", handle: () => ({ data: null }) },
+	{ method: "GET", path: "/api/experimental/voice/models", handle: () => ({ location: location(""), data: [] }) },
+	{
+		method: "GET",
+		path: "/api/fs/list",
+		handle: (ctx, _params, url) => {
+			const directory = url.searchParams.get("path") || ctx.options.cwd;
+			const target = resolve(directory);
+			return {
+				location: location(requestDirectory(ctx, url)),
+				data: existsSync(target) && statSync(target).isDirectory() ? fsEntries(target) : [],
+			};
+		},
+	},
+	{
+		method: "GET",
+		path: "/api/fs/find",
+		handle: (ctx, _params, url) => {
+			const directory = requestDirectory(ctx, url);
+			const query = url.searchParams.get("query") ?? "";
+			return { location: location(directory), data: query ? findFiles(directory, query) : [] };
+		},
+	},
+	{
+		method: "GET",
+		path: "/api/fs/read/*",
+		handle: (_ctx, _params, url, _body, _request, response) => {
+			const raw = url.pathname.slice("/api/fs/read/".length);
+			const target = resolve(decodeURIComponent(raw));
+			if (!existsSync(target) || !statSync(target).isFile()) {
+				response.writeHead(404, { "content-type": "application/json" });
+				response.end(JSON.stringify({ _tag: "FileNotFoundError", path: target, message: "file not found" }));
+				return undefined;
+			}
+			response.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+			createReadStream(target).pipe(response);
+			return undefined;
+		},
+	},
+];
+
+export { readBody };

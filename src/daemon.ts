@@ -1,0 +1,283 @@
+/**
+ * Background process management for `pi-webui start|stop|restart|status|url`.
+ * State lives in ~/.config/pi/service.state.json; logs go to ~/.config/pi/service.log.
+ */
+import { spawn, spawnSync } from "node:child_process";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { parseArgs, SERVICE_LOG_PATH, SERVICE_STATE_PATH, type ServiceOptions, serverUrls } from "./config.ts";
+import { signedInUrl } from "./server.ts";
+
+export interface ServiceState {
+	pid: number;
+	cwd: string;
+	hostname: string;
+	port: number;
+	auth: boolean;
+	startedAt: number;
+}
+
+export function readState(): ServiceState | undefined {
+	try {
+		return JSON.parse(readFileSync(SERVICE_STATE_PATH, "utf8")) as ServiceState;
+	} catch {
+		return undefined;
+	}
+}
+
+export function writeState(state: ServiceState): void {
+	try {
+		mkdirSync(dirname(SERVICE_STATE_PATH), { recursive: true });
+		writeFileSync(SERVICE_STATE_PATH, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+	} catch {
+		// A read-only home only costs process tracking, not serving.
+	}
+}
+
+export function removeState(pid: number): void {
+	try {
+		const current = readState();
+		if (current?.pid === pid && existsSync(SERVICE_STATE_PATH)) rmSync(SERVICE_STATE_PATH);
+	} catch {
+		// Best effort cleanup.
+	}
+}
+
+function alive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+function cmdline(pid: number): string[] | undefined {
+	try {
+		return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean);
+	} catch {
+		return undefined;
+	}
+}
+
+/** True when the pid belongs to a pi-service entry point, not a recycled pid. */
+function isServicePid(pid: number): boolean {
+	const parts = cmdline(pid);
+	if (!parts) return false;
+	const joined = parts.join(" ");
+	if (!joined.includes("index.ts")) return false;
+	if (joined.includes("packages/service")) return true;
+	try {
+		return readlinkSync(`/proc/${pid}/cwd`).endsWith("/packages/service");
+	} catch {
+		return false;
+	}
+}
+
+function runningState(): ServiceState | undefined {
+	const state = readState();
+	if (!state) return undefined;
+	if (!alive(state.pid) || !isServicePid(state.pid)) {
+		removeState(state.pid);
+		return undefined;
+	}
+	return state;
+}
+
+/** Fallback lookup for instances started outside the daemon (e.g. the old restart script). */
+function listenerPid(port: number): number | undefined {
+	const result = spawnSync("ss", ["-ltnp"], { encoding: "utf8" });
+	if (result.status !== 0) return undefined;
+	for (const line of result.stdout.split("\n")) {
+		if (!line.includes(`:${port} `)) continue;
+		const match = /pid=(\d+)/.exec(line);
+		if (!match) continue;
+		const pid = Number(match[1]);
+		if (isServicePid(pid)) return pid;
+	}
+	return undefined;
+}
+
+async function probe(options: ServiceOptions, timeoutMs = 800): Promise<boolean> {
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	try {
+		const headers: Record<string, string> = {};
+		if (options.auth) {
+			headers.authorization = `Basic ${Buffer.from(`opencode:${options.password}`).toString("base64")}`;
+		}
+		const res = await fetch(`${serverUrls(options)[0]}/api/info`, { headers, signal: controller.signal });
+		return res.status === 200 || res.status === 401;
+	} catch {
+		return false;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+function printRunning(options: ServiceOptions, state?: ServiceState, verb = "running"): void {
+	console.log(`pi-webui ${verb}${state ? ` (pid ${state.pid})` : ""}`);
+	console.log(`  webui  ${signedInUrl(options)}`);
+	console.log(`  api    ${serverUrls(options).join(" ")}`);
+	console.log(`  cwd    ${options.cwd}`);
+	console.log(`  log    ${SERVICE_LOG_PATH}`);
+}
+
+function hasFlagValue(args: string[], name: string): boolean {
+	return args.some((arg) => arg === `--${name}` || arg.startsWith(`--${name}=`));
+}
+
+function hasFlag(args: string[], name: string): boolean {
+	return args.includes(`--${name}`);
+}
+
+export async function startCommand(args: string[]): Promise<number> {
+	const options = parseArgs(args);
+	const existing = runningState();
+	if (existing) {
+		const existingOptions: ServiceOptions = {
+			...options,
+			hostname: existing.hostname,
+			port: existing.port,
+			cwd: existing.cwd,
+			auth: existing.auth,
+		};
+		if (await probe(existingOptions)) {
+			console.log(`pi-webui is already running (pid ${existing.pid}) — ${signedInUrl(existingOptions)}`);
+			return 0;
+		}
+	}
+	if (await probe(options)) {
+		console.log(
+			`port ${options.hostname}:${options.port} is already answering — an external pi-service is running there`,
+		);
+		return 1;
+	}
+	const script = resolve(process.argv[1] ?? "");
+	const logFd = openSync(SERVICE_LOG_PATH, "a", 0o600);
+	const child = spawn(process.execPath, [script, "serve", ...args], {
+		detached: true,
+		stdio: ["ignore", logFd, logFd],
+		env: { ...process.env },
+	});
+	closeSync(logFd);
+	child.unref();
+	let exited = false;
+	child.once("exit", () => {
+		exited = true;
+	});
+	const deadline = Date.now() + 20_000;
+	while (Date.now() < deadline) {
+		if (await probe(options, 500)) {
+			printRunning(options, readState(), "started");
+			return 0;
+		}
+		if (exited) break;
+		await new Promise((done) => setTimeout(done, 250));
+	}
+	console.error(`pi-webui failed to start; see ${SERVICE_LOG_PATH}`);
+	return 1;
+}
+
+export async function stopCommand(_args: string[]): Promise<number> {
+	const state = runningState();
+	const options = parseArgs([]);
+	const pid = state?.pid ?? listenerPid(options.port);
+	if (!pid) {
+		console.log("pi-webui is not running");
+		return 0;
+	}
+	try {
+		process.kill(pid, "SIGTERM");
+	} catch {
+		// Already gone.
+	}
+	const deadline = Date.now() + 5000;
+	while (Date.now() < deadline) {
+		if (!alive(pid) || !isServicePid(pid)) break;
+		await new Promise((done) => setTimeout(done, 100));
+	}
+	if (alive(pid) && isServicePid(pid)) {
+		// SIGKILL only as a last resort after graceful shutdown timed out.
+		try {
+			process.kill(pid, "SIGKILL");
+		} catch {
+			// Already gone.
+		}
+	}
+	removeState(pid);
+	console.log(`pi-webui stopped (pid ${pid})`);
+	return 0;
+}
+
+export async function restartCommand(args: string[]): Promise<number> {
+	const previous = runningState();
+	const effective = [...args];
+	if (previous && !hasFlagValue(args, "cwd")) effective.push("--cwd", previous.cwd);
+	if (previous?.auth && !hasFlag(args, "auth") && !hasFlag(args, "no-auth")) effective.push("--auth");
+	const stopCode = await stopCommand([]);
+	if (stopCode !== 0) return stopCode;
+	return startCommand(effective);
+}
+
+function pidCwd(pid: number): string | undefined {
+	const parts = cmdline(pid) ?? [];
+	for (let i = 0; i < parts.length - 1; i++) {
+		if (parts[i] === "--cwd") return resolve(parts[i + 1]);
+		if (parts[i].startsWith("--cwd=")) return resolve(parts[i].slice("--cwd=".length));
+	}
+	try {
+		return readlinkSync(`/proc/${pid}/cwd`);
+	} catch {
+		return undefined;
+	}
+}
+
+export async function statusCommand(_args: string[]): Promise<number> {
+	const state = runningState();
+	const options = parseArgs([]);
+	if (!state) {
+		if (await probe(options)) {
+			const pid = listenerPid(options.port);
+			const cwd = pid ? (pidCwd(pid) ?? options.cwd) : options.cwd;
+			printRunning(
+				{ ...options, cwd },
+				pid
+					? { pid, cwd, hostname: options.hostname, port: options.port, auth: options.auth, startedAt: 0 }
+					: undefined,
+			);
+			return 0;
+		}
+		console.log("pi-webui is stopped");
+		return 3;
+	}
+	printRunning({ ...options, hostname: state.hostname, port: state.port, cwd: state.cwd, auth: state.auth }, state);
+	return 0;
+}
+
+export async function urlCommand(_args: string[]): Promise<number> {
+	const state = runningState();
+	const options = parseArgs([]);
+	if (!state && !(await probe(options))) {
+		console.error("pi-webui is not running");
+		return 1;
+	}
+	const effective = state
+		? { ...options, hostname: state.hostname, port: state.port, cwd: state.cwd, auth: state.auth }
+		: options;
+	console.log(signedInUrl(effective));
+	return 0;
+}
+
+export function usage(): void {
+	console.log(`usage:
+  pi-webui start [options]    start in the background
+  pi-webui stop               stop the background instance
+  pi-webui restart [options]  stop, then start again
+  pi-webui status             show whether it is running
+  pi-webui url                print the WebUI URL
+  pi-webui serve [options]    run in the foreground
+
+options:
+  --port <port> --hostname <addr> --cwd <dir> --auth --no-auth --password <pw>`);
+}
