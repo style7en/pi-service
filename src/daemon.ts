@@ -5,6 +5,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs, SERVICE_LOG_PATH, SERVICE_STATE_PATH, type ServiceOptions, serverUrls } from "./config.ts";
 import { signedInUrl } from "./server.ts";
 
@@ -54,6 +55,15 @@ function alive(pid: number): boolean {
 
 function cmdline(pid: number): string[] | undefined {
 	try {
+		if (process.platform === "win32") {
+			const result = spawnSync(
+				"powershell",
+				["-NoProfile", "-Command", `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`],
+				{ encoding: "utf8", timeout: 10000, windowsHide: true },
+			);
+			const out = result.stdout?.trim();
+			return out ? [out] : undefined;
+		}
 		return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean);
 	} catch {
 		return undefined;
@@ -61,12 +71,25 @@ function cmdline(pid: number): string[] | undefined {
 }
 
 /** True when the pid belongs to a pi-service entry point, not a recycled pid. */
+const servicePidCache = new Map<number, boolean>();
 function isServicePid(pid: number): boolean {
+	const cached = servicePidCache.get(pid);
+	if (cached !== undefined) return cached;
+	const result = checkServicePid(pid);
+	servicePidCache.set(pid, result);
+	return result;
+}
+
+function checkServicePid(pid: number): boolean {
 	const parts = cmdline(pid);
 	if (!parts) return false;
 	const joined = parts.join(" ");
 	if (!joined.includes("index.ts")) return false;
 	if (joined.includes("packages/service")) return true;
+	if (process.platform === "win32") {
+		const self = dirname(fileURLToPath(import.meta.url)).replace(/\\/g, "/").toLowerCase();
+		return joined.replace(/\\/g, "/").toLowerCase().includes(self);
+	}
 	try {
 		return readlinkSync(`/proc/${pid}/cwd`).endsWith("/packages/service");
 	} catch {
@@ -86,6 +109,18 @@ function runningState(): ServiceState | undefined {
 
 /** Fallback lookup for instances started outside the daemon (e.g. the old restart script). */
 function listenerPid(port: number): number | undefined {
+	if (process.platform === "win32") {
+		const result = spawnSync("netstat", ["-ano", "-p", "TCP"], { encoding: "utf8", windowsHide: true });
+		if (result.status !== 0) return undefined;
+		for (const line of result.stdout.split("\n")) {
+			if (!line.includes("LISTENING") || !new RegExp(`:${port}(?!\d)`).test(line)) continue;
+			const match = /(\d+)\s*$/.exec(line.trim());
+			if (!match) continue;
+			const pid = Number(match[1]);
+			if (isServicePid(pid)) return pid;
+		}
+		return undefined;
+	}
 	const result = spawnSync("ss", ["-ltnp"], { encoding: "utf8" });
 	if (result.status !== 0) return undefined;
 	for (const line of result.stdout.split("\n")) {
@@ -194,7 +229,7 @@ export async function stopCommand(_args: string[]): Promise<number> {
 	}
 	const deadline = Date.now() + 5000;
 	while (Date.now() < deadline) {
-		if (!alive(pid) || !isServicePid(pid)) break;
+		if (!alive(pid)) break;
 		await new Promise((done) => setTimeout(done, 100));
 	}
 	if (alive(pid) && isServicePid(pid)) {

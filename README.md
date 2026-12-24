@@ -105,8 +105,8 @@ pi-service/
 
 ## 已知问题
 
-- `pi-service stop` 依赖 Linux `/proc` 识别进程，Windows 上可能无法结束守护进程；
-  可用 `taskkill /PID <pid> /F`（pid 见 `pi-service status`）
+- Windows 上 `pi-service stop/restart` 依赖 PowerShell（`Get-CimInstance Win32_Process`）识别进程，
+  首次调用约需几秒；若 PowerShell 被禁用，可手动 `taskkill /PID <pid> /F`（pid 见 `pi-service status`）
 - Windows 首次使用需手动创建 `~/.config/pi/` 目录
 
 ## Third-party notices
