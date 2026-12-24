@@ -244,10 +244,16 @@ export const routes: Array<{
 	{
 		method: "PATCH",
 		path: "/api/session/:sessionID",
-		handle: async (ctx, params, _url, body) => {
+		handle: async (ctx, params, _url, body, _request, response) => {
 			if (typeof body.title === "string") await ctx.service.rename(params.sessionID, body.title);
-			const session = await ctx.service.get(params.sessionID);
-			return session ? { data: session } : undefined;
+			if (!(await ctx.service.get(params.sessionID))) {
+				response.writeHead(404, { "content-type": "application/json" });
+				response.end(
+					JSON.stringify({ _tag: "SessionNotFoundError", sessionID: params.sessionID, message: "session not found" }),
+				);
+				return;
+			}
+			response.writeHead(204).end();
 		},
 	},
 	{
@@ -325,15 +331,16 @@ export const routes: Array<{
 	{
 		method: "POST",
 		path: "/api/session/:sessionID/model",
-		handle: async (ctx, params, _url, body) => {
+		handle: async (ctx, params, _url, body, _request, response) => {
 			const providerID = String(
 				body.providerID ?? (body.model as { providerID?: string } | undefined)?.providerID ?? "",
 			);
 			const modelID = String(body.modelID ?? (body.model as { id?: string } | undefined)?.id ?? "");
-			return { data: await ctx.service.setModel(params.sessionID, providerID, modelID) };
+			await ctx.service.setModel(params.sessionID, providerID, modelID);
+			response.writeHead(204).end();
 		},
 	},
-	{ method: "POST", path: "/api/session/:sessionID/agent", handle: () => ({ data: true }) },
+	{ method: "POST", path: "/api/session/:sessionID/agent", handle: noContent },
 	{ method: "POST", path: "/api/session/:sessionID/background", handle: noContent },
 	{
 		method: "GET",
@@ -350,7 +357,7 @@ export const routes: Array<{
 		path: "/api/session/:sessionID/permission",
 		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
 	},
-	{ method: "POST", path: "/api/session/:sessionID/permission/:requestID/reply", handle: () => ({ data: true }) },
+	{ method: "POST", path: "/api/session/:sessionID/permission/:requestID/reply", handle: noContent },
 	{ method: "GET", path: "/api/event", handle: async () => undefined },
 	{
 		method: "GET",
@@ -532,9 +539,9 @@ export const routes: Array<{
 		path: "/api/session/:sessionID/form",
 		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
 	},
-	{ method: "POST", path: "/api/session/:sessionID/view", handle: () => ({ data: true }) },
+	{ method: "POST", path: "/api/session/:sessionID/view", handle: noContent },
 	{ method: "DELETE", path: "/api/session/:sessionID/inbox/:inboxID", handle: noContent },
-	{ method: "PATCH", path: "/api/session/:sessionID/inbox/:inboxID", handle: () => ({ data: true }) },
+	{ method: "PATCH", path: "/api/session/:sessionID/inbox/:inboxID", handle: noContent },
 	{
 		method: "POST",
 		path: "/api/session/:sessionID/fork",
@@ -550,19 +557,19 @@ export const routes: Array<{
 	{
 		method: "POST",
 		path: "/api/session/:sessionID/command",
-		handle: async (ctx, params, _url, body) => {
+		handle: async (ctx, params, _url, body, _request, response) => {
 			const name = String(body.name ?? "");
 			const text = String(body.text ?? "");
 			await ctx.service.prompt(params.sessionID, text ? `/${name} ${text}` : `/${name}`);
-			return { data: { type: "user", payload: { text }, delivery: "steer" } };
+			response.writeHead(204).end();
 		},
 	},
 	{
 		method: "POST",
 		path: "/api/session/:sessionID/shell",
-		handle: async (ctx, params, _url, body) => {
+		handle: async (ctx, params, _url, body, _request, response) => {
 			await ctx.service.shell(params.sessionID, String(body.command ?? ""));
-			return { data: { type: "shell", command: String(body.command ?? "") } };
+			response.writeHead(204).end();
 		},
 	},
 	{
@@ -584,8 +591,8 @@ export const routes: Array<{
 		}),
 	},
 	{ method: "POST", path: "/api/experimental/fs/write", handle: () => ({ data: true }) },
-	{ method: "POST", path: "/api/experimental/fs/watch", handle: () => ({ data: true }) },
-	{ method: "DELETE", path: "/api/experimental/fs/watch", handle: () => ({ data: true }) },
+	{ method: "POST", path: "/api/experimental/fs/watch", handle: noContent },
+	{ method: "DELETE", path: "/api/experimental/fs/watch", handle: noContent },
 	{
 		method: "POST",
 		path: "/api/experimental/session/:sessionID/wait",
@@ -622,14 +629,14 @@ export const routes: Array<{
 		},
 	},
 	{ method: "POST", path: "/api/plugin/check", handle: () => ({ data: [] }) },
-	{ method: "POST", path: "/api/plugin/update", handle: () => ({ data: [] }) },
+	{ method: "POST", path: "/api/plugin/update", handle: noContent },
 	{ method: "GET", path: "/api/experimental/automation", handle: () => ({ data: [] }) },
 	{ method: "GET", path: "/api/experimental/secret", handle: () => ({ data: [] }) },
 	{ method: "PUT", path: "/api/experimental/secret", handle: () => ({ data: true }) },
-	{ method: "DELETE", path: "/api/experimental/secret", handle: () => ({ data: true }) },
+	{ method: "DELETE", path: "/api/experimental/secret", handle: noContent },
 	{ method: "GET", path: "/api/pty", handle: () => ({ data: [] }) },
 	{ method: "POST", path: "/api/rpc/:rpcID/:method", handle: () => ({ data: null }) },
-	{ method: "POST", path: "/api/worktree/refresh", handle: () => ({ data: true }) },
+	{ method: "POST", path: "/api/worktree/refresh", handle: noContent },
 	{
 		method: "GET",
 		path: "/api/experimental/session/:sessionID/terminal",
