@@ -109,6 +109,11 @@ pi-service/
   可用 `taskkill /PID <pid> /F`（pid 见 `pi-webui status`）
 - Windows 首次使用需手动创建 `~/.config/pi/` 目录
 
+## Third-party notices
+
+`web/` 构建产物包含 OpenCode UI（MIT）、OFL/Apache 字体、Shiki 词法与 Office 预览 wasm 等
+第三方组件，详见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)（zip 内附同名文件）。
+
 ## License
 
 MIT
