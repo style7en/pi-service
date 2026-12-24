@@ -18,6 +18,18 @@ type Result = unknown | undefined;
 
 const location = (directory: string) => ({ directory });
 
+/** Respond 204 No Content, matching the OpenCode SDK's `successStatus: 204, empty: true` operations. */
+const noContent = (
+	_ctx: Ctx,
+	_params: Record<string, string>,
+	_url: URL,
+	_body: Record<string, unknown>,
+	_request: IncomingMessage,
+	response: ServerResponse,
+): undefined => {
+	response.writeHead(204).end();
+};
+
 /** Resolve an OpenCode `location[directory]` deepObject query parameter. */
 function requestDirectory(ctx: Ctx, url?: URL): string {
 	return url?.searchParams.get("location[directory]") || ctx.options.cwd;
@@ -241,7 +253,16 @@ export const routes: Array<{
 	{
 		method: "DELETE",
 		path: "/api/session/:sessionID",
-		handle: async (ctx, params) => ({ data: await ctx.service.remove(params.sessionID) }),
+		handle: async (ctx, params, _url, _body, _request, response) => {
+			if (!(await ctx.service.remove(params.sessionID))) {
+				response.writeHead(404, { "content-type": "application/json" });
+				response.end(
+					JSON.stringify({ _tag: "SessionNotFoundError", sessionID: params.sessionID, message: "session not found" }),
+				);
+				return;
+			}
+			response.writeHead(204).end();
+		},
 	},
 	{
 		method: "GET",
@@ -313,7 +334,7 @@ export const routes: Array<{
 		},
 	},
 	{ method: "POST", path: "/api/session/:sessionID/agent", handle: () => ({ data: true }) },
-	{ method: "POST", path: "/api/session/:sessionID/background", handle: () => ({ data: true }) },
+	{ method: "POST", path: "/api/session/:sessionID/background", handle: noContent },
 	{
 		method: "GET",
 		path: "/api/session/:sessionID/context",
@@ -512,7 +533,7 @@ export const routes: Array<{
 		handle: (ctx, _params, url) => ({ location: location(requestDirectory(ctx, url)), data: [] }),
 	},
 	{ method: "POST", path: "/api/session/:sessionID/view", handle: () => ({ data: true }) },
-	{ method: "DELETE", path: "/api/session/:sessionID/inbox/:inboxID", handle: () => ({ data: true }) },
+	{ method: "DELETE", path: "/api/session/:sessionID/inbox/:inboxID", handle: noContent },
 	{ method: "PATCH", path: "/api/session/:sessionID/inbox/:inboxID", handle: () => ({ data: true }) },
 	{
 		method: "POST",
@@ -547,10 +568,7 @@ export const routes: Array<{
 	{
 		method: "POST",
 		path: "/api/location/reload",
-		handle: (ctx, _params, url) => ({
-			location: location(requestDirectory(ctx, url)),
-			data: { directory: ctx.options.cwd },
-		}),
+		handle: noContent,
 	},
 	{
 		method: "PATCH",
@@ -571,7 +589,10 @@ export const routes: Array<{
 	{
 		method: "POST",
 		path: "/api/experimental/session/:sessionID/wait",
-		handle: async (ctx, params) => ({ data: await ctx.service.wait(params.sessionID) }),
+		handle: async (ctx, params, _url, _body, _request, response) => {
+			await ctx.service.wait(params.sessionID);
+			response.writeHead(204).end();
+		},
 	},
 	{
 		method: "GET",
