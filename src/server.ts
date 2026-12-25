@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { type Ctx, readBody, routes } from "./api.ts";
+import { type Ctx, HttpError, readBody, routes } from "./api.ts";
 import type { ServiceOptions } from "./config.ts";
 import { serverUrls } from "./config.ts";
 import { makeEvent } from "./hub.ts";
@@ -45,6 +45,22 @@ function json(response: ServerResponse, payload: unknown, status = 200): void {
 	response.end(body);
 }
 
+function errorResponse(response: ServerResponse, error: unknown): void {
+	if (response.headersSent) {
+		response.destroy();
+		return;
+	}
+	if (error instanceof HttpError) {
+		json(response, { _tag: error.tag, message: error.message }, error.status);
+		return;
+	}
+	if (error instanceof URIError) {
+		json(response, { _tag: "BadRequestError", message: "malformed URL encoding" }, 400);
+		return;
+	}
+	json(response, { _tag: "InternalError", message: String((error as Error)?.message ?? error) }, 500);
+}
+
 function match(path: string, pattern: string): Record<string, string> | undefined {
 	const parts = pattern.split("/").filter(Boolean);
 	const actual = path.split("/").filter(Boolean);
@@ -70,11 +86,17 @@ export function createHttpServer(ctx: Ctx): Server {
 	const staticFiles = new Static(ctx.options.webDir);
 
 	const server = createServer((request, response) => {
-		void handle(request, response);
+		void handle(request, response).catch((error) => errorResponse(response, error));
 	});
 
 	async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
-		const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
+		let url: URL;
+		try {
+			url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
+		} catch {
+			json(response, { _tag: "BadRequestError", message: "malformed request URL" }, 400);
+			return;
+		}
 		const isApi = url.pathname === "/api" || url.pathname.startsWith("/api/");
 
 		response.setHeader("access-control-allow-origin", request.headers.origin ?? "*");
@@ -82,6 +104,11 @@ export function createHttpServer(ctx: Ctx): Server {
 		response.setHeader("access-control-allow-headers", "authorization,content-type");
 		if (request.method === "OPTIONS") {
 			response.writeHead(204).end();
+			return;
+		}
+
+		if (isApi && ctx.closing?.()) {
+			json(response, { _tag: "ServiceUnavailableError", message: "service is shutting down" }, 503);
 			return;
 		}
 
@@ -104,17 +131,23 @@ export function createHttpServer(ctx: Ctx): Server {
 
 		for (const route of routes) {
 			if (route.method !== request.method) continue;
-			const params = match(url.pathname, route.path);
-			if (!params) continue;
-			const body =
-				request.method === "POST" || request.method === "PATCH" || request.method === "PUT"
-					? await readBody(request)
-					: {};
+			let params: Record<string, string> | undefined;
 			try {
+				params = match(url.pathname, route.path);
+			} catch (error) {
+				errorResponse(response, error);
+				return;
+			}
+			if (!params) continue;
+			try {
+				const body =
+					request.method === "POST" || request.method === "PATCH" || request.method === "PUT"
+						? await readBody(request)
+						: {};
 				const result = await route.handle(ctx, params, url, body, request, response);
 				if (result !== undefined) json(response, result);
 			} catch (error) {
-				json(response, { _tag: "InternalError", message: String((error as Error)?.message ?? error) }, 500);
+				errorResponse(response, error);
 			}
 			return;
 		}

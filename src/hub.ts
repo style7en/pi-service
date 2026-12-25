@@ -23,6 +23,18 @@ export class Hub {
 		return this.clients.size;
 	}
 
+	/** Ends every SSE stream so a closing server is not held open by keep-alive event connections. */
+	closeAll(): void {
+		for (const client of this.clients) {
+			try {
+				client.end();
+			} catch {
+				// Already closed.
+			}
+		}
+		this.clients.clear();
+	}
+
 	publish(event: OcEvent): void {
 		const body = `data: ${JSON.stringify(event)}\n\n`;
 		for (const client of this.clients) {

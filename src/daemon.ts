@@ -15,6 +15,8 @@ export interface ServiceState {
 	hostname: string;
 	port: number;
 	auth: boolean;
+	/** Original `serve` arguments, so restart keeps --agent-dir/--session-dir/--web-dir and friends. */
+	args?: string[];
 	startedAt: number;
 }
 
@@ -70,27 +72,29 @@ function cmdline(pid: number): string[] | undefined {
 	}
 }
 
-/** True when the pid belongs to a pi-service entry point, not a recycled pid. */
+/** True/false when known; undefined when the command line could not be read (inconclusive). */
 const servicePidCache = new Map<number, boolean>();
-function isServicePid(pid: number): boolean {
+function isServicePid(pid: number): boolean | undefined {
 	const cached = servicePidCache.get(pid);
 	if (cached !== undefined) return cached;
 	const result = checkServicePid(pid);
+	// An unreadable command line (e.g. PowerShell timeout) is inconclusive; do not cache a false negative.
+	if (result === undefined) return undefined;
 	servicePidCache.set(pid, result);
 	return result;
 }
 
-function checkServicePid(pid: number): boolean {
+function checkServicePid(pid: number): boolean | undefined {
 	const parts = cmdline(pid);
-	if (!parts) return false;
+	if (!parts) return undefined;
 	const joined = parts.join(" ");
 	if (!joined.includes("index.ts")) return false;
 	if (joined.includes("packages/service")) return true;
 	const self = dirname(fileURLToPath(import.meta.url)).replace(/\\/g, "/").toLowerCase();
 	const normalized = joined.replace(/\\/g, "/").toLowerCase();
 	if (normalized.includes(self)) return true;
-	// Relative invocation such as `bun src/index.ts serve` (cwd is not readable via /proc on Windows).
-	if (/(^|[\s])src\/index\.ts(?=\s|$)/.test(normalized) || /packages\/service\/src\/index\.ts/.test(normalized)) return true;
+	// Relative invocation such as `bun src/index.ts serve` from the project directory.
+	if (/(^|[\s])src\/index\.ts\s+serve(?=\s|$)/.test(normalized)) return true;
 	try {
 		return readlinkSync(`/proc/${pid}/cwd`).endsWith("/packages/service");
 	} catch {
@@ -101,7 +105,9 @@ function checkServicePid(pid: number): boolean {
 function runningState(): ServiceState | undefined {
 	const state = readState();
 	if (!state) return undefined;
-	if (!alive(state.pid) || !isServicePid(state.pid)) {
+	// Only drop the state file when we are sure the pid is gone or belongs to something else.
+	const valid = alive(state.pid) ? isServicePid(state.pid) : false;
+	if (valid === false) {
 		removeState(state.pid);
 		return undefined;
 	}
@@ -133,7 +139,7 @@ function rawListenerPid(port: number): number | undefined {
 /** Fallback lookup for instances started outside the daemon (e.g. the old restart script). */
 function listenerPid(port: number): number | undefined {
 	const pid = rawListenerPid(port);
-	return pid !== undefined && isServicePid(pid) ? pid : undefined;
+	return pid !== undefined && isServicePid(pid) === true ? pid : undefined;
 }
 
 async function probe(options: ServiceOptions, timeoutMs = 800): Promise<boolean> {
@@ -178,8 +184,33 @@ function isStandaloneServerProcess(pid: number): boolean {
 	const normalized = parts.join(" ").replace(/\\/g, "/");
 	// A pi host launched with `-e .../src/extension/index.ts` also contains "index.ts" on its command line.
 	if (normalized.includes("extension/index.ts") || normalized.includes("cli.js")) return false;
-	return checkServicePid(pid) || /(?:^|\s)\S*(?:\/|^)src\/index\.ts(?=\s|$)/.test(normalized) || /(?:^|\s)index\.ts(?=\s|$)/.test(normalized);
+	return checkServicePid(pid) === true || /(?:^|\s)index\.ts\s+serve(?=\s|$)/.test(normalized);
 }
+
+/** Asks a running service to drain in-flight work and exit cleanly; Windows cannot deliver SIGTERM properly. */
+async function requestShutdown(options: ServiceOptions, timeoutMs = 1500): Promise<boolean> {
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	try {
+		const headers: Record<string, string> = {};
+		if (options.auth) {
+			headers.authorization = `Basic ${Buffer.from(`opencode:${options.password}`).toString("base64")}`;
+		}
+		const res = await fetch(`${serverUrls(options)[0]}/api/service/shutdown`, {
+			method: "POST",
+			headers,
+			signal: controller.signal,
+		});
+		await res.text().catch(() => "");
+		return res.status === 202;
+	} catch {
+		return false;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+const GRACEFUL_STOP_TIMEOUT_MS = 10 * 60_000;
 
 function printRunning(options: ServiceOptions, state?: ServiceState, verb = "running"): void {
 	console.log(`pi-service ${verb}${state ? ` (pid ${state.pid})` : ""}`);
@@ -195,6 +226,37 @@ function hasFlagValue(args: string[], name: string): boolean {
 
 function hasFlag(args: string[], name: string): boolean {
 	return args.includes(`--${name}`);
+}
+
+/** Removes flags from `previous` that `current` overrides, then appends `current`. */
+function mergeArgs(previous: string[], current: string[]): string[] {
+	const overridden = new Set<string>();
+	for (const token of current) {
+		if (!token.startsWith("--")) continue;
+		overridden.add(token.slice(2).split("=")[0]);
+	}
+	// Alias groups so e.g. `--no-auth` drops a previous `--auth` and `--port` replaces `--listen-port`.
+	if (overridden.has("auth") || overridden.has("no-auth")) {
+		overridden.add("auth");
+		overridden.add("no-auth");
+	}
+	if (overridden.has("port") || overridden.has("listen-port")) {
+		overridden.add("port");
+		overridden.add("listen-port");
+	}
+	const out: string[] = [];
+	for (let i = 0; i < previous.length; i++) {
+		const token = previous[i];
+		const name = token.startsWith("--") ? token.slice(2).split("=")[0] : undefined;
+		if (name && overridden.has(name)) {
+			// Skip the separate value of `--flag value` (but not the next flag).
+			if (!token.includes("=") && previous[i + 1] && !previous[i + 1].startsWith("--")) i++;
+			continue;
+		}
+		out.push(token);
+	}
+	out.push(...current);
+	return out;
 }
 
 export async function startCommand(args: string[]): Promise<number> {
@@ -276,18 +338,27 @@ export async function stopCommand(args: string[]): Promise<number> {
 		console.log("pi-service is not running");
 		return 0;
 	}
-	try {
-		process.kill(pid, "SIGTERM");
-	} catch {
-		// Already gone.
+	const target: ServiceOptions = state
+		? { ...options, hostname: state.hostname, port: state.port, cwd: state.cwd, auth: state.auth }
+		: options;
+	if (await requestShutdown(target)) {
+		const deadline = Date.now() + GRACEFUL_STOP_TIMEOUT_MS;
+		while (alive(pid) && Date.now() < deadline) {
+			await new Promise((done) => setTimeout(done, 200));
+		}
+	} else {
+		try {
+			process.kill(pid, "SIGTERM");
+		} catch {
+			// Already gone.
+		}
+		const deadline = Date.now() + 5000;
+		while (alive(pid) && Date.now() < deadline) {
+			await new Promise((done) => setTimeout(done, 100));
+		}
 	}
-	const deadline = Date.now() + 5000;
-	while (Date.now() < deadline) {
-		if (!alive(pid)) break;
-		await new Promise((done) => setTimeout(done, 100));
-	}
-	if (alive(pid) && isServicePid(pid)) {
-		// SIGKILL only as a last resort after graceful shutdown timed out.
+	if (alive(pid) && isServicePid(pid) === true) {
+		// SIGKILL only as a last resort after graceful shutdown timed out or failed.
 		try {
 			process.kill(pid, "SIGKILL");
 		} catch {
@@ -301,9 +372,9 @@ export async function stopCommand(args: string[]): Promise<number> {
 
 export async function restartCommand(args: string[]): Promise<number> {
 	const previous = runningState();
-	const effective = [...args];
-	if (previous && !hasFlagValue(args, "cwd")) effective.push("--cwd", previous.cwd);
-	if (previous?.auth && !hasFlag(args, "auth") && !hasFlag(args, "no-auth")) effective.push("--auth");
+	const effective = previous?.args?.length ? mergeArgs(previous.args, args) : [...args];
+	if (previous && !hasFlagValue(effective, "cwd")) effective.push("--cwd", previous.cwd);
+	if (previous?.auth && !hasFlag(effective, "auth") && !hasFlag(effective, "no-auth")) effective.push("--auth");
 	const stopCode = await stopCommand([]);
 	if (stopCode !== 0) return stopCode;
 	return startCommand(effective);

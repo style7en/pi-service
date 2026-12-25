@@ -1,7 +1,8 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import type { Dirent } from "node:fs";
 import { createReadStream, existsSync, readdirSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { networkInterfaces } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import type { ServiceOptions } from "./config.ts";
 import { projectID } from "./ids.ts";
@@ -12,11 +13,51 @@ export interface Ctx {
 	options: ServiceOptions;
 	started: number;
 	version: string;
+	/** Set by standalone hosts so `POST /api/service/shutdown` can drain and exit. */
+	shutdown?: (reason: string) => void;
+	/** True once shutdown started, so new API calls get 503 instead of racing the teardown. */
+	closing?: () => boolean;
 }
 
 type Result = unknown | undefined;
 
+const MAX_BODY_BYTES = 32 * 1024 * 1024;
+
+export class HttpError extends Error {
+	constructor(
+		readonly status: number,
+		readonly tag: string,
+		message: string,
+	) {
+		super(message);
+		this.name = "HttpError";
+	}
+}
+
+function sessionNotFound(response: ServerResponse, sessionID: string): undefined {
+	response.writeHead(404, { "content-type": "application/json" });
+	response.end(
+		JSON.stringify({ _tag: "SessionNotFoundError", sessionID, message: "session not found" }),
+	);
+	return undefined;
+}
+
 const location = (directory: string) => ({ directory });
+
+/** Loopback or an address assigned to this machine (so LAN-bound instances can still be stopped locally). */
+function isLocalRequest(request: IncomingMessage): boolean {
+	const remote = request.socket.remoteAddress;
+	if (!remote) return false;
+	const normalized = remote.startsWith("::ffff:") ? remote.slice(7) : remote;
+	if (normalized === "127.0.0.1" || normalized === "::1") return true;
+	for (const addresses of Object.values(networkInterfaces())) {
+		for (const item of addresses ?? []) {
+			const address = item.address.startsWith("::ffff:") ? item.address.slice(7) : item.address;
+			if (address === normalized) return true;
+		}
+	}
+	return false;
+}
 
 /** Respond 204 No Content, matching the OpenCode SDK's `successStatus: 204, empty: true` operations. */
 const noContent = (
@@ -39,22 +80,35 @@ function now() {
 	return Date.now();
 }
 
-const vcsCache = new Map<string, { at: number; info: unknown }>();
+interface VcsInfo {
+	provider?: string;
+	branch: Record<string, string>;
+}
+
+const vcsCache = new Map<string, { at: number; info: Promise<VcsInfo> }>();
+
+function git(args: string[], timeout = 5000): Promise<string> {
+	return new Promise((resolveGit, rejectGit) => {
+		execFile("git", args, { encoding: "utf8", timeout, windowsHide: true }, (error, stdout) => {
+			if (error) rejectGit(error);
+			else resolveGit(stdout);
+		});
+	});
+}
 
 /** Best-effort git info for a location; the web UI always dereferences `branch`, so it is never null. */
-function vcsInfo(directory: string): { provider?: string; branch: Record<string, string> } {
+async function vcsInfo(directory: string): Promise<VcsInfo> {
 	const cached = vcsCache.get(directory);
-	if (cached && Date.now() - cached.at < 5000) return cached.info as never;
-	let info: { provider?: string; branch: Record<string, string> } = { branch: {} };
-	try {
-		const current = execFileSync("git", ["-C", directory, "rev-parse", "--abbrev-ref", "HEAD"], {
-			encoding: "utf8",
-			windowsHide: true,
-		}).trim();
-		if (current) info = { provider: "git", branch: { current } };
-	} catch {
-		info = { branch: {} };
-	}
+	if (cached && Date.now() - cached.at < 5000) return cached.info;
+	const info = (async (): Promise<VcsInfo> => {
+		try {
+			const current = (await git(["-C", directory, "rev-parse", "--abbrev-ref", "HEAD"])).trim();
+			if (current) return { provider: "git", branch: { current } };
+		} catch {
+			// Not a git repository or git unavailable.
+		}
+		return { branch: {} };
+	})();
 	vcsCache.set(directory, { at: Date.now(), info });
 	return info;
 }
@@ -134,13 +188,9 @@ function fsEntries(baseDir: string, target: string, limit = 500) {
 	return out.sort((a, b) => a.path.localeCompare(b.path));
 }
 
-function gitBranches(directory: string): string[] {
+async function gitBranches(directory: string): Promise<string[]> {
 	try {
-		const out = execFileSync("git", ["-C", directory, "branch", "--format=%(refname:short)"], {
-			encoding: "utf8",
-			windowsHide: true,
-			timeout: 5000,
-		});
+		const out = await git(["-C", directory, "branch", "--format=%(refname:short)"]);
 		return out
 			.split(/\r?\n/)
 			.map((line) => line.trim())
@@ -166,7 +216,7 @@ function findFiles(root: string, query: string, limit = 200) {
 			if (entry.name === "node_modules" || entry.name === ".git") continue;
 			const full = join(dir, entry.name);
 			if (entry.isDirectory()) stack.push(full);
-			else if (entry.name.toLowerCase().includes(needle)) out.push({ path: relative(root, full), type: "file" });
+			else if (entry.name.toLowerCase().includes(needle)) out.push({ path: relative(root, full).replaceAll("\\", "/"), type: "file" });
 			if (out.length >= limit) break;
 		}
 	}
@@ -175,17 +225,32 @@ function findFiles(root: string, query: string, limit = 200) {
 
 async function readBody(request: IncomingMessage): Promise<Record<string, unknown>> {
 	const chunks: Buffer[] = [];
-	for await (const chunk of request) chunks.push(chunk as Buffer);
-	if (!chunks.length) return {};
-	try {
-		return JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
-	} catch {
-		return {};
+	let size = 0;
+	for await (const chunk of request) {
+		const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+		size += buffer.length;
+		if (size > MAX_BODY_BYTES) {
+			throw new HttpError(413, "PayloadTooLargeError", `request body exceeds ${MAX_BODY_BYTES} bytes`);
+		}
+		chunks.push(buffer);
 	}
+	if (!chunks.length) return {};
+	const text = Buffer.concat(chunks).toString("utf8");
+	if (!text.trim()) return {};
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		throw new HttpError(400, "BadRequestError", "request body is not valid JSON");
+	}
+	if (parsed === null || typeof parsed !== "object") {
+		throw new HttpError(400, "BadRequestError", "request body must be a JSON object");
+	}
+	return parsed as Record<string, unknown>;
 }
 
 function dataUriToImage(uri: string): { type: "image"; data: string; mimeType: string } | undefined {
-	const match = /^data:([^;]+);base64,(.*)$/.exec(uri);
+	const match = /^data:([^;,]+)(?:;[^,]*)?;base64,(.*)$/.exec(uri);
 	if (!match) return undefined;
 	return { type: "image", data: match[2], mimeType: match[1] };
 }
@@ -213,6 +278,30 @@ export const routes: Array<{
 			paths: { tmp: ctx.options.cwd },
 			capabilities: {},
 		}),
+	},
+	{
+		method: "POST",
+		path: "/api/service/shutdown",
+		handle: (ctx, _params, _url, _body, request, response) => {
+			if (!isLocalRequest(request)) {
+				response.writeHead(403, { "content-type": "application/json" });
+				response.end(
+					JSON.stringify({ _tag: "ForbiddenError", message: "shutdown is only available from the local machine" }),
+				);
+				return undefined;
+			}
+			if (!ctx.shutdown) {
+				response.writeHead(501, { "content-type": "application/json" });
+				response.end(
+					JSON.stringify({ _tag: "NotImplementedError", message: "shutdown is not supported in this process" }),
+				);
+				return undefined;
+			}
+			response.writeHead(202, { "content-type": "application/json" });
+			response.end(JSON.stringify({ data: { shuttingDown: true } }));
+			setImmediate(() => ctx.shutdown?.("api"));
+			return undefined;
+		},
 	},
 	{
 		method: "GET",
@@ -252,11 +341,7 @@ export const routes: Array<{
 		handle: async (ctx, params, _url, _body, _request, response) => {
 			const session = await ctx.service.get(params.sessionID);
 			if (session) return { data: session };
-			response.writeHead(404, { "content-type": "application/json" });
-			response.end(
-				JSON.stringify({ _tag: "SessionNotFoundError", sessionID: params.sessionID, message: "session not found" }),
-			);
-			return undefined;
+			return sessionNotFound(response, params.sessionID);
 		},
 	},
 	{
@@ -264,13 +349,7 @@ export const routes: Array<{
 		path: "/api/session/:sessionID",
 		handle: async (ctx, params, _url, body, _request, response) => {
 			if (typeof body.title === "string") await ctx.service.rename(params.sessionID, body.title);
-			if (!(await ctx.service.get(params.sessionID))) {
-				response.writeHead(404, { "content-type": "application/json" });
-				response.end(
-					JSON.stringify({ _tag: "SessionNotFoundError", sessionID: params.sessionID, message: "session not found" }),
-				);
-				return;
-			}
+			if (!(await ctx.service.get(params.sessionID))) return sessionNotFound(response, params.sessionID);
 			response.writeHead(204).end();
 		},
 	},
@@ -278,22 +357,16 @@ export const routes: Array<{
 		method: "DELETE",
 		path: "/api/session/:sessionID",
 		handle: async (ctx, params, _url, _body, _request, response) => {
-			if (!(await ctx.service.remove(params.sessionID))) {
-				response.writeHead(404, { "content-type": "application/json" });
-				response.end(
-					JSON.stringify({ _tag: "SessionNotFoundError", sessionID: params.sessionID, message: "session not found" }),
-				);
-				return;
-			}
+			if (!(await ctx.service.remove(params.sessionID))) return sessionNotFound(response, params.sessionID);
 			response.writeHead(204).end();
 		},
 	},
 	{
 		method: "GET",
 		path: "/api/session/:sessionID/message",
-		handle: async (ctx, params, url) => {
+		handle: async (ctx, params, url, _body, _request, response) => {
 			const messages = await ctx.service.messages(params.sessionID);
-			if (!messages) return { data: [], cursor: {} };
+			if (!messages) return sessionNotFound(response, params.sessionID);
 			// OpenCode stores oldest first; Pi sessions are rendered newest first unless the caller asks for asc.
 			const order = url.searchParams.get("order") === "asc" ? "asc" : "desc";
 			const ordered = order === "asc" ? [...messages].reverse() : messages;
@@ -304,8 +377,9 @@ export const routes: Array<{
 	{
 		method: "GET",
 		path: "/api/session/:sessionID/message/:messageID",
-		handle: async (ctx, params) => {
-			const messages = (await ctx.service.messages(params.sessionID)) ?? [];
+		handle: async (ctx, params, _url, _body, _request, response) => {
+			const messages = await ctx.service.messages(params.sessionID);
+			if (!messages) return sessionNotFound(response, params.sessionID);
 			return { data: messages.find((item) => item.id === params.messageID) ?? null };
 		},
 	},
@@ -317,7 +391,8 @@ export const routes: Array<{
 	{
 		method: "POST",
 		path: "/api/session/:sessionID/prompt",
-		handle: async (ctx, params, _url, body) => {
+		handle: async (ctx, params, _url, body, _request, response) => {
+			if (!(await ctx.service.get(params.sessionID))) return sessionNotFound(response, params.sessionID);
 			const text = String(body.text ?? "");
 			const files = Array.isArray(body.files)
 				? (body.files as Array<{
@@ -329,9 +404,16 @@ export const routes: Array<{
 				: [];
 			const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
 			const attachments: Array<Record<string, unknown>> = [];
+			const unsupported: string[] = [];
 			for (const file of files) {
-				const image = file.uri ? dataUriToImage(file.uri) : undefined;
-				if (!image) continue;
+				const uri = typeof file.uri === "string" ? file.uri : "";
+				// file:// entries are @file context references already present in the prompt text.
+				if (!uri.startsWith("data:")) continue;
+				const image = dataUriToImage(uri);
+				if (!image || !image.mimeType.startsWith("image/")) {
+					unsupported.push(file.name ?? image?.mimeType ?? "attachment");
+					continue;
+				}
 				images.push(image);
 				attachments.push({
 					data: image.data,
@@ -341,6 +423,13 @@ export const routes: Array<{
 					...(file.description ? { description: file.description } : {}),
 					...(file.mention ? { mention: file.mention } : {}),
 				});
+			}
+			if (unsupported.length) {
+				throw new HttpError(
+					400,
+					"UnsupportedAttachmentError",
+					`only image attachments are supported: ${unsupported.join(", ")}`,
+				);
 			}
 			const inputID = typeof body.id === "string" && /^msg_/.test(body.id) ? body.id : undefined;
 			const result = await ctx.service.prompt(params.sessionID, text, images as never, inputID, attachments);
@@ -365,17 +454,27 @@ export const routes: Array<{
 	{
 		method: "POST",
 		path: "/api/session/:sessionID/compact",
-		handle: async (ctx, params) => ({ data: await ctx.service.compact(params.sessionID) }),
+		handle: async (ctx, params, _url, _body, _request, response) => {
+			if (!(await ctx.service.compact(params.sessionID))) return sessionNotFound(response, params.sessionID);
+			return { data: true };
+		},
 	},
 	{
 		method: "POST",
 		path: "/api/session/:sessionID/model",
 		handle: async (ctx, params, _url, body, _request, response) => {
+			if (!(await ctx.service.get(params.sessionID))) return sessionNotFound(response, params.sessionID);
 			const providerID = String(
 				body.providerID ?? (body.model as { providerID?: string } | undefined)?.providerID ?? "",
 			);
 			const modelID = String(body.modelID ?? (body.model as { id?: string } | undefined)?.id ?? "");
-			await ctx.service.setModel(params.sessionID, providerID, modelID);
+			if (!(await ctx.service.setModel(params.sessionID, providerID, modelID))) {
+				response.writeHead(400, { "content-type": "application/json" });
+				response.end(
+					JSON.stringify({ _tag: "BadRequestError", message: `unknown model: ${providerID}/${modelID}` }),
+				);
+				return;
+			}
 			response.writeHead(204).end();
 		},
 	},
@@ -521,10 +620,10 @@ export const routes: Array<{
 	{
 		method: "GET",
 		path: "/api/vcs",
-		handle: (ctx, _params, url) => ({
-			location: location(requestDirectory(ctx, url)),
-			data: vcsInfo(requestDirectory(ctx, url)),
-		}),
+		handle: async (ctx, _params, url) => {
+			const directory = requestDirectory(ctx, url);
+			return { location: location(directory), data: await vcsInfo(directory) };
+		},
 	},
 	{
 		method: "GET",
@@ -539,9 +638,9 @@ export const routes: Array<{
 	{
 		method: "GET",
 		path: "/api/vcs/branch",
-		handle: (ctx, _params, url) => {
+		handle: async (ctx, _params, url) => {
 			const directory = requestDirectory(ctx, url);
-			return { location: location(directory), data: gitBranches(directory) };
+			return { location: location(directory), data: await gitBranches(directory) };
 		},
 	},
 	{ method: "GET", path: "/api/worktree", handle: () => [] },
@@ -597,6 +696,7 @@ export const routes: Array<{
 		method: "POST",
 		path: "/api/session/:sessionID/command",
 		handle: async (ctx, params, _url, body, _request, response) => {
+			if (!(await ctx.service.get(params.sessionID))) return sessionNotFound(response, params.sessionID);
 			const name = String(body.name ?? "");
 			const text = String(body.text ?? "");
 			await ctx.service.prompt(params.sessionID, text ? `/${name} ${text}` : `/${name}`);
@@ -734,7 +834,9 @@ export const routes: Array<{
 				return undefined;
 			}
 			response.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
-			createReadStream(target).pipe(response);
+			const stream = createReadStream(target);
+			stream.on("error", () => response.destroy());
+			stream.pipe(response);
 			return undefined;
 		},
 	},

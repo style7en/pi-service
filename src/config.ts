@@ -82,6 +82,10 @@ export function parseArgs(argv: string[]): ServiceOptions {
 	const stored = readStored();
 	const hostnameValue = flag(argv, "hostname") ?? stored.hostname ?? "127.0.0.1";
 	const portValue = flag(argv, "port") ?? flag(argv, "listen-port") ?? stored.port ?? 4097;
+	const port = Number(portValue);
+	if (!Number.isInteger(port) || port < 1 || port > 65535) {
+		throw new Error(`invalid port '${portValue}': expected an integer between 1 and 65535`);
+	}
 	const password = flag(argv, "password") ?? stored.password ?? randomBytes(24).toString("base64url");
 	const cwd = flag(argv, "cwd") ?? process.cwd();
 	const agentDir = flag(argv, "agent-dir") ?? join(homedir(), ".pi", "agent");
@@ -92,7 +96,7 @@ export function parseArgs(argv: string[]): ServiceOptions {
 
 	return {
 		hostname: hostnameValue,
-		port: Number(portValue),
+		port,
 		password,
 		cwd: resolve(cwd),
 		agentDir: resolve(agentDir),

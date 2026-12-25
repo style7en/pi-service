@@ -75,6 +75,8 @@ export class Service {
 	readonly runtime: ModelRuntime;
 	readonly options: ServiceOptions;
 	private live = new Map<string, LiveSession>();
+	private loading = new Map<string, Promise<LiveSession | undefined>>();
+	private pendingRuns = new Set<Promise<unknown>>();
 	private drafts = new Map<string, DraftSession>();
 	/** OpenCode ids the web UI chose for sessions, mapped to Pi session files. */
 	private aliases = new Map<string, string>();
@@ -573,10 +575,12 @@ export class Service {
 				mimeType: String((file as never as { mimeType?: string }).mimeType ?? "image/png"),
 			}));
 		const streaming = live.agent.isStreaming;
-		const run = live.agent.prompt(text, {
-			...(images.length ? { images: images as never } : {}),
-			...(streaming ? { streamingBehavior: "steer" as const } : {}),
-		});
+		const run = this.track(
+			live.agent.prompt(text, {
+				...(images.length ? { images: images as never } : {}),
+				...(streaming ? { streamingBehavior: "steer" as const } : {}),
+			}),
+		);
 		void run.catch((error) => {
 			const message = String((error as Error)?.message ?? error);
 			live.lastError = message;
@@ -631,7 +635,7 @@ export class Service {
 		live.running = true;
 		live.lastError = undefined;
 		try {
-			const result = await live.agent.executeBash(command, undefined, { id: shellID } as never);
+			const result = await this.track(live.agent.executeBash(command, undefined, { id: shellID } as never));
 			const text = result.output ?? "";
 			this.emitFor(live, "session.shell.ended", {
 				shell: shellInfo(result.cancelled ? "killed" : "exited", result.exitCode),
@@ -696,6 +700,7 @@ export class Service {
 			live.agent.dispose();
 		}
 		this.live.clear();
+		this.pendingRuns.clear();
 	}
 
 	// ------------------------------------------------------------------ models
@@ -735,11 +740,44 @@ export class Service {
 	private async load(id: string): Promise<LiveSession | undefined> {
 		const existing = this.live.get(id);
 		if (existing) return existing;
-		const { path, record } = await this.resolve(id);
-		if (!path) return undefined;
-		const manager = SessionManager.open(path);
-		const directory = record?.cwd || this.options.cwd;
-		return this.attach(id, path, directory, manager, record?.rendered ?? 0);
+		const pending = this.loading.get(id);
+		if (pending) return pending;
+		const task = (async () => {
+			const { path, record } = await this.resolve(id);
+			if (!path) return undefined;
+			const manager = SessionManager.open(path);
+			const directory = record?.cwd || this.options.cwd;
+			return this.attach(id, path, directory, manager, record?.rendered ?? 0);
+		})();
+		this.loading.set(id, task);
+		try {
+			return await task;
+		} finally {
+			if (this.loading.get(id) === task) this.loading.delete(id);
+		}
+	}
+
+	private track<T>(promise: Promise<T>): Promise<T> {
+		this.pendingRuns.add(promise);
+		void promise.then(
+			() => this.pendingRuns.delete(promise),
+			() => this.pendingRuns.delete(promise),
+		);
+		return promise;
+	}
+
+	/** Waits for in-flight prompts and shell runs before the process exits. */
+	async drain(): Promise<void> {
+		while (
+			this.pendingRuns.size > 0 ||
+			[...this.live.values()].some((live) => live.agent.isStreaming || live.agent.isBashRunning)
+		) {
+			if (this.pendingRuns.size > 0) {
+				await Promise.allSettled([...this.pendingRuns]);
+			} else {
+				await new Promise((done) => setTimeout(done, 100));
+			}
+		}
 	}
 
 	private async attach(

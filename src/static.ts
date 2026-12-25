@@ -74,7 +74,9 @@ export class Static {
 			response.end();
 			return true;
 		}
-		createReadStream(target).pipe(response);
+		const stream = createReadStream(target);
+		stream.on("error", () => response.destroy());
+		stream.pipe(response);
 		return true;
 	}
 }

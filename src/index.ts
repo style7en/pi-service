@@ -54,9 +54,18 @@ if (command === "status") process.exit(await statusCommand(args));
 if (command === "url") process.exit(await urlCommand(args));
 
 const options = parseArgs(args);
+const launchArgs = [...args];
+let closing = false;
 
 const service = await Service.start(options);
-const server = createHttpServer({ service, options, started: Date.now(), version });
+const server = createHttpServer({
+	service,
+	options,
+	started: Date.now(),
+	version,
+	closing: () => closing,
+	shutdown: (reason) => void shutdown(reason),
+});
 
 await listen(server, options);
 rememberConfig({ hostname: options.hostname, port: options.port, password: options.password });
@@ -66,6 +75,7 @@ writeState({
 	hostname: options.hostname,
 	port: options.port,
 	auth: options.auth,
+	args: launchArgs,
 	startedAt: Date.now(),
 });
 
@@ -81,11 +91,23 @@ if (options.printUrl) {
 	console.log(`  web    ${options.webDir}`);
 }
 
+/** Drains in-flight prompts and closes the connection; safe to call repeatedly. */
 async function shutdown(signal: string): Promise<void> {
-	service.dispose();
-	server.close(() => process.exit(0));
-	setTimeout(() => process.exit(0), 3000).unref();
+	if (closing) return;
+	closing = true;
 	void signal;
+	// New connections are refused immediately; SSE streams are ended so browsers reconnect after the restart.
+	const closed = new Promise<void>((resolveClosed) => server.close(() => resolveClosed()));
+	service.hub.closeAll();
+	// Let running turns finish before tearing down the agents.
+	await service.drain().catch(() => undefined);
+	service.dispose();
+	removeState(process.pid);
+	server.closeIdleConnections?.();
+	const timer = setTimeout(() => process.exit(0), 2000);
+	await Promise.race([closed, new Promise<void>((resolveTimeout) => setTimeout(resolveTimeout, 2000))]);
+	clearTimeout(timer);
+	process.exit(0);
 }
 
 process.on("exit", () => removeState(process.pid));
