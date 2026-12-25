@@ -192,6 +192,7 @@ export async function startCommand(args: string[]): Promise<number> {
 		detached: true,
 		stdio: ["ignore", logFd, logFd],
 		env: { ...process.env },
+		windowsHide: true,
 	});
 	closeSync(logFd);
 	child.unref();

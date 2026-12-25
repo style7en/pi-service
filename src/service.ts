@@ -310,6 +310,7 @@ export class Service {
 		text: string,
 		files?: Array<{ type: string; [key: string]: unknown }>,
 		inputID?: string,
+		attachments?: Array<Record<string, unknown>>,
 	): Promise<{ inboxID: string; messageID: string }> {
 		const live = await this.load(id);
 		if (!live) throw new Error(`session not found: ${id}`);
@@ -326,7 +327,7 @@ export class Service {
 				data: {
 					inboxID,
 					sessionID: id,
-					item: { type: "user", payload: { text, files: [] }, delivery: "steer" },
+					item: { type: "user", payload: { text, files: attachments ?? [] }, delivery: "steer" },
 				},
 			}),
 		);

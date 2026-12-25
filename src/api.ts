@@ -49,6 +49,7 @@ function vcsInfo(directory: string): { provider?: string; branch: Record<string,
 	try {
 		const current = execFileSync("git", ["-C", directory, "rev-parse", "--abbrev-ref", "HEAD"], {
 			encoding: "utf8",
+			windowsHide: true,
 		}).trim();
 		if (current) info = { provider: "git", branch: { current } };
 	} catch {
@@ -301,10 +302,31 @@ export const routes: Array<{
 		path: "/api/session/:sessionID/prompt",
 		handle: async (ctx, params, _url, body) => {
 			const text = String(body.text ?? "");
-			const files = Array.isArray(body.files) ? (body.files as Array<{ uri?: string }>) : [];
-			const images = files.map((file) => (file.uri ? dataUriToImage(file.uri) : undefined)).filter(Boolean) as never;
+			const files = Array.isArray(body.files)
+				? (body.files as Array<{
+						uri?: string;
+						name?: string;
+						description?: string;
+						mention?: { start: number; end: number; text: string };
+					}>)
+				: [];
+			const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
+			const attachments: Array<Record<string, unknown>> = [];
+			for (const file of files) {
+				const image = file.uri ? dataUriToImage(file.uri) : undefined;
+				if (!image) continue;
+				images.push(image);
+				attachments.push({
+					data: image.data,
+					mime: image.mimeType,
+					source: { type: "inline" },
+					...(file.name ? { name: file.name } : {}),
+					...(file.description ? { description: file.description } : {}),
+					...(file.mention ? { mention: file.mention } : {}),
+				});
+			}
 			const inputID = typeof body.id === "string" && /^msg_/.test(body.id) ? body.id : undefined;
-			const result = await ctx.service.prompt(params.sessionID, text, images, inputID);
+			const result = await ctx.service.prompt(params.sessionID, text, images as never, inputID, attachments);
 			return {
 				data: {
 					id: result.inboxID,
@@ -313,7 +335,7 @@ export const routes: Array<{
 					time: { created: Date.now() },
 					type: "user",
 					delivery: "steer",
-					payload: { text },
+					payload: { text, ...(attachments.length ? { files: attachments } : {}) },
 				},
 			};
 		},

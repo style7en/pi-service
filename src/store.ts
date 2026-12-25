@@ -25,11 +25,21 @@ export interface OcSession {
 	parentID?: string;
 }
 
+export interface OcFileAttachment {
+	data: string;
+	mime: string;
+	source: { type: "inline" } | { type: "uri"; uri: string };
+	name?: string;
+	description?: string;
+	mention?: { start: number; end: number; text: string };
+}
+
 export interface OcMessage {
 	id: string;
 	type: "user" | "assistant" | "idle";
 	time: Record<string, number>;
 	text?: string;
+	files?: OcFileAttachment[];
 	agent?: string;
 	model?: { id: string; providerID: string; variant: string };
 	content?: unknown[];
@@ -249,11 +259,32 @@ export function toOcMessages(record: SessionRecord): OcMessage[] {
 			ordinal++;
 			lastAssistant = undefined;
 			tools = new Map();
+			const text = textOf(message.content);
+			const files: OcFileAttachment[] = [];
+			const parts = Array.isArray(message.content) ? (message.content as Array<Record<string, unknown>>) : [];
+			const mentions = [...text.matchAll(/@([^\s@]+\.(?:png|jpe?g|gif|webp|bmp|svg|avif|ico))/gi)];
+			for (const part of parts) {
+				if (part.type !== "image") continue;
+				const data = typeof part.data === "string" ? part.data : "";
+				const mime = typeof part.mimeType === "string" ? part.mimeType : "image/png";
+				if (!data) continue;
+				const match = mentions[files.length];
+				const ext = mime.split("/")[1]?.replace("jpeg", "jpg") || "png";
+				const name = match?.[1] ?? `image-${files.length + 1}.${ext}`;
+				files.push({
+					data,
+					mime,
+					source: { type: "inline" },
+					name,
+					...(match ? { mention: { start: match.index ?? 0, end: (match.index ?? 0) + match[0].length, text: match[0] } } : {}),
+				});
+			}
 			out.push({
 				id: messageID(scope, `m:${ordinal}`),
 				type: "user",
 				time: { created: stamp },
-				text: textOf(message.content),
+				text,
+				...(files.length ? { files } : {}),
 			});
 			continue;
 		}
