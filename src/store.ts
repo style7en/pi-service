@@ -314,6 +314,7 @@ export function toOcMessages(record: SessionRecord, promptIdFor?: (ordinal: numb
 				id: messageID(scope, `compact:${entry.id}`),
 				type: "assistant",
 				agent: "build",
+				model: record.model,
 				time: { created: Date.parse(entry.timestamp), completed: Date.parse(entry.timestamp) },
 				content: [{ type: "text", text: `Context compacted (${entry.tokensBefore} tokens before).` }],
 				finish: "stop",
