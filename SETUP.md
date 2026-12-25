@@ -6,9 +6,9 @@
 ## 解压
 
 ```bash
-mkdir -p ~/apps
-tar -xzf pi-service.tar.gz -C ~/apps
-mv ~/apps/service ~/apps/pi-service
+mkdir -p ~/application
+tar -xzf pi-service.tar.gz -C ~/application
+mv ~/application/service ~/application/pi-service
 ```
 
 ## 链接 Pi SDK
@@ -18,14 +18,14 @@ mv ~/apps/service ~/apps/pi-service
 
 ```bash
 PI_VERSION="$(cat ~/.pi/agent/install/current-version)"
-ln -sfn "$HOME/.pi/agent/install/releases/$PI_VERSION/node_modules" ~/apps/pi-service/node_modules
+ln -sfn "$HOME/.pi/agent/install/releases/$PI_VERSION/node_modules" ~/application/pi-service/node_modules
 ```
 
 ## 注册 Pi 扩展（可选，随 pi 自动启停）
 
 ```bash
 mkdir -p ~/.pi/agent/extensions
-ln -sfn ~/apps/pi-service/src/extension ~/.pi/agent/extensions/pi-service
+ln -sfn ~/application/pi-service/src/extension ~/.pi/agent/extensions/pi-service
 ```
 
 安装后在 pi 中使用 `/service start|stop|status|url`；pi 会话启动时会自动拉起服务，退出时停止。
@@ -35,7 +35,7 @@ ln -sfn ~/apps/pi-service/src/extension ~/.pi/agent/extensions/pi-service
 ```bash
 cat > ~/.local/bin/pi-service <<'EOF'
 #!/usr/bin/env bash
-exec "$HOME/.bun/bin/bun" "$HOME/apps/pi-service/src/index.ts" "$@"
+exec "$HOME/.bun/bin/bun" "$HOME/application/pi-service/src/index.ts" "$@"
 EOF
 chmod +x ~/.local/bin/pi-service
 ```

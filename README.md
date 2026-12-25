@@ -37,17 +37,17 @@ pi install git:github.com/style7en/pi-service
 ### 方式二：手动部署
 
 ```bash
-mkdir -p ~/apps
-git clone https://github.com/style7en/pi-service ~/apps/pi-service
-cd ~/apps/pi-service && bun install
+mkdir -p ~/application
+git clone https://github.com/style7en/pi-service ~/application/pi-service
+cd ~/application/pi-service && bun install
 
 # 链接 Pi SDK 的 node_modules（Linux/macOS；Windows 用 junction /mklink /J）
 PI_VERSION="$(cat ~/.pi/agent/install/current-version)"
-ln -sfn "$HOME/.pi/agent/install/releases/$PI_VERSION/node_modules" ~/apps/pi-service/node_modules
+ln -sfn "$HOME/.pi/agent/install/releases/$PI_VERSION/node_modules" ~/application/pi-service/node_modules
 
 # 注册 Pi 扩展（可选，随 pi 自动启停）
 mkdir -p ~/.pi/agent/extensions
-ln -sfn ~/apps/pi-service/src/extension ~/.pi/agent/extensions/pi-service
+ln -sfn ~/application/pi-service/src/extension ~/.pi/agent/extensions/pi-service
 ```
 
 ### 安装 `pi-service` 命令
@@ -55,7 +55,7 @@ ln -sfn ~/apps/pi-service/src/extension ~/.pi/agent/extensions/pi-service
 ```bash
 cat > ~/.local/bin/pi-service <<'EOF'
 #!/usr/bin/env bash
-exec "$HOME/.bun/bin/bun" "$HOME/apps/pi-service/src/index.ts" "$@"
+exec "$HOME/.bun/bin/bun" "$HOME/application/pi-service/src/index.ts" "$@"
 EOF
 chmod +x ~/.local/bin/pi-service
 ```
@@ -64,7 +64,7 @@ Windows 下创建 `%USERPROFILE%\.local\bin\pi-service.cmd`：
 
 ```bat
 @echo off
-"%USERPROFILE%\.bun\bin\bun.exe" "%USERPROFILE%\apps\pi-service\src\index.ts" %*
+"%USERPROFILE%\.bun\bin\bun.exe" "%USERPROFILE%\application\pi-service\src\index.ts" %*
 ```
 
 ## 使用
