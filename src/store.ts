@@ -34,9 +34,16 @@ export interface OcFileAttachment {
 	mention?: { start: number; end: number; text: string };
 }
 
+/** OpenCode's `Session.StructuredError` shape (`VP` in its OpenAPI spec). */
+export interface OcStructuredError {
+	type: string;
+	message: string;
+	status?: number;
+}
+
 export interface OcMessage {
 	id: string;
-	type: "user" | "assistant" | "idle";
+	type: "user" | "assistant" | "idle" | "shell";
 	time: Record<string, number>;
 	text?: string;
 	files?: OcFileAttachment[];
@@ -45,9 +52,17 @@ export interface OcMessage {
 	content?: unknown[];
 	finish?: string;
 	rawFinish?: string;
+	error?: OcStructuredError;
 	cost?: number;
 	tokens?: OcTokens;
 	outcome?: string;
+	// Shell message fields (OpenCode `Session.Message.Shell`).
+	shellID?: string;
+	command?: string;
+	status?: "running" | "exited" | "timeout" | "killed";
+	exit?: number;
+	shell?: string;
+	output?: { output: string; cursor: number; size: number; truncated: boolean };
 }
 
 export interface SessionRecord {
@@ -64,6 +79,8 @@ export interface SessionRecord {
 	cost: number;
 	model: { id: string; providerID: string; variant: string };
 	title: string;
+	outcome: "succeeded" | "failed" | "interrupted";
+	lastError?: OcStructuredError;
 	lastAssistantText?: string;
 }
 
@@ -100,27 +117,73 @@ function textOf(content: unknown): string {
 		.join("\n");
 }
 
-/** Reads one session file and turns it into the summary the API needs. */
+/** Maps Pi's `stopReason` onto OpenCode's `finish` enum (stop|length|tool-calls|content-filter|error|unknown). */
+export function finishForStopReason(stopReason?: string): string {
+	switch (stopReason) {
+		case "toolUse":
+			return "tool-calls";
+		case "length":
+			return "length";
+		case "error":
+			return "error";
+		case "aborted":
+			// OpenCode's finish enum has no "aborted"; rawFinish preserves it and idle outcome is "interrupted".
+			return "unknown";
+		case "content-filter":
+			return "content-filter";
+		default:
+			return "stop";
+	}
+}
+
+/** Builds an OpenCode `Session.StructuredError` from Pi's `errorMessage` text (often `"404: {...}"`). */
+export function ocErrorFromMessage(errorMessage?: string): OcStructuredError {
+	const message = errorMessage?.trim() || "Model request failed";
+	const match = /^(\d{3})\b/.exec(message);
+	const code = match ? Number(match[1]) : undefined;
+	return {
+		type: "provider_error",
+		message,
+		...(code !== undefined && code >= 100 && code <= 599 ? { status: code } : {}),
+	};
+}
+
 export function readSession(path: string, fallbackCwd = ""): SessionRecord | undefined {
 	let entries: SessionEntry[];
 	let header: { id?: string; cwd?: string; timestamp?: string } | undefined;
 	let storedName: string | undefined;
+	let mtime = Date.now();
 	try {
 		const manager = SessionManager.open(path);
 		entries = manager.getBranch();
-		header = manager.getHeader() as { id?: string; cwd?: string; timestamp?: string } | undefined;
+		header = (manager.getHeader() as { id?: string; cwd?: string; timestamp?: string } | undefined) ?? undefined;
 		storedName = manager.getSessionName();
 		if (!header?.id) header = (entries[0] as never as { id?: string; cwd?: string; timestamp?: string }) ?? undefined;
+		mtime = statSync(path).mtimeMs;
 	} catch {
 		return undefined;
 	}
-	const stat = statSync(path);
+	return buildSessionRecord(path, entries, header, storedName, fallbackCwd, mtime);
+}
+
+/** Shared by disk-backed sessions and unflushed in-memory live sessions. */
+export function buildSessionRecord(
+	path: string,
+	entries: SessionEntry[],
+	header: { id?: string; cwd?: string; timestamp?: string } | undefined,
+	storedName: string | undefined,
+	fallbackCwd: string,
+	modified: number,
+): SessionRecord {
+	const now = Date.now();
 	const tokens = emptyTokens();
 	let cost = 0;
 	let model = { id: "unknown", providerID: "unknown", variant: "default" };
 	let name: string | undefined = storedName;
 	let firstUser = "";
 	let lastAssistantText: string | undefined;
+	let lastAssistantStopReason: string | undefined;
+	let lastAssistantError: string | undefined;
 	let rendered = 0;
 
 	for (const entry of entries) {
@@ -140,6 +203,8 @@ export function readSession(path: string, fallbackCwd = ""): SessionRecord | und
 			content?: unknown;
 			timestamp?: number | string;
 			usage?: unknown;
+			stopReason?: string;
+			errorMessage?: string;
 		};
 		if (message.role === "user") {
 			rendered++;
@@ -153,25 +218,54 @@ export function readSession(path: string, fallbackCwd = ""): SessionRecord | und
 			if (provider && modelId) model = { id: modelId, providerID: provider, variant: "default" };
 			const text = textOf(message.content);
 			if (text) lastAssistantText = text;
+			lastAssistantStopReason = message.stopReason;
+			lastAssistantError = message.errorMessage;
 		}
 	}
 
-	const created = header?.timestamp ? Date.parse(header.timestamp) : stat.birthtimeMs;
+	const outcome: SessionRecord["outcome"] =
+		lastAssistantStopReason === "error"
+			? "failed"
+			: lastAssistantStopReason === "aborted"
+				? "interrupted"
+				: "succeeded";
+	const created = header?.timestamp ? Date.parse(header.timestamp) : modified || now;
 	return {
 		path,
 		id: header?.id ?? "",
 		cwd: (header?.cwd as string) || fallbackCwd || "",
 		name,
-		created: Number.isFinite(created) ? created : stat.birthtimeMs,
-		modified: stat.mtimeMs,
+		created: Number.isFinite(created) ? created : now,
+		modified,
 		entries,
 		rendered,
 		tokens,
 		cost,
 		model,
 		title: name?.trim() || firstUser.trim().split("\n")[0].slice(0, 80) || "New session",
+		outcome,
+		...(lastAssistantStopReason === "error" ? { lastError: ocErrorFromMessage(lastAssistantError) } : {}),
 		lastAssistantText,
 	};
+}
+
+/** Maps Pi entry ids to rendered OpenCode message ids (used for `fork` `before` boundaries). */
+export function ocIdsByPiEntry(
+	entries: SessionEntry[],
+	scope: string,
+	promptIdFor?: (ordinal: number) => string | undefined,
+): Map<string, string> {
+	const out = new Map<string, string>();
+	let ordinal = 0;
+	for (const entry of entries) {
+		if (entry.type !== "message") continue;
+		const role = (entry.message as { role?: string })?.role;
+		if (role !== "user" && role !== "assistant") continue;
+		ordinal++;
+		const id = (role === "user" ? promptIdFor?.(ordinal) : undefined) ?? messageID(scope, `m:${ordinal}`);
+		out.set(entry.id, id);
+	}
+	return out;
 }
 
 export function toOcSession(
@@ -192,7 +286,7 @@ export function toOcSession(
 		},
 		title: record.title,
 		location: { directory: record.cwd },
-		outcome: "succeeded",
+		outcome: record.outcome,
 		...(options?.parentID ? { parentID: options.parentID } : {}),
 	};
 }
@@ -207,11 +301,10 @@ interface ToolContent {
 }
 
 /** Converts stored Pi entries into the newest-first message list the web UI expects. */
-export function toOcMessages(record: SessionRecord): OcMessage[] {
+export function toOcMessages(record: SessionRecord, promptIdFor?: (ordinal: number) => string | undefined): OcMessage[] {
 	const scope = record.path;
 	const out: OcMessage[] = [];
 	let ordinal = 0;
-	let lastAssistant: OcMessage | undefined;
 	let tools = new Map<string, ToolContent>();
 
 	for (const entry of record.entries) {
@@ -257,7 +350,6 @@ export function toOcMessages(record: SessionRecord): OcMessage[] {
 
 		if (message.role === "user") {
 			ordinal++;
-			lastAssistant = undefined;
 			tools = new Map();
 			const text = textOf(message.content);
 			const files: OcFileAttachment[] = [];
@@ -280,7 +372,7 @@ export function toOcMessages(record: SessionRecord): OcMessage[] {
 				});
 			}
 			out.push({
-				id: messageID(scope, `m:${ordinal}`),
+				id: promptIdFor?.(ordinal) ?? messageID(scope, `m:${ordinal}`),
 				type: "user",
 				time: { created: stamp },
 				text,
@@ -304,18 +396,20 @@ export function toOcMessages(record: SessionRecord): OcMessage[] {
 		}
 
 		if (message.role === "bashExecution") {
-			const command = (message as { command?: string }).command ?? "";
-			const output =
-				textOf((message as { content?: unknown }).content) || String((message as { output?: string }).output ?? "");
-			const tool: ToolContent = {
-				type: "tool",
+			const bash = message as unknown as { command?: string; exitCode?: number; output?: unknown; content?: unknown; cancelled?: boolean; truncated?: boolean };
+			const command = bash.command ?? "";
+			const output = bash.output !== undefined ? String(bash.output ?? "") : textOf(bash.content);
+			// OpenCode models `!` shell runs as standalone `type: "shell"` messages (Session.Message.Shell).
+			out.push({
 				id: messageID(scope, `bash:${entry.id}`),
-				name: "bash",
-				executed: false,
-				state: { status: "completed", input: { command }, content: [{ type: "text", text: output }] },
+				type: "shell",
+				shellID: `sh_${messageID(scope, `bash:${entry.id}`).slice(4)}`,
+				command,
+				status: bash.cancelled ? "killed" : "exited",
+				...(typeof bash.exitCode === "number" ? { exit: bash.exitCode } : {}),
+				output: { output, cursor: output.length, size: output.length, truncated: Boolean(bash.truncated) },
 				time: { created: stamp, completed: stamp },
-			};
-			if (lastAssistant?.content) (lastAssistant.content as unknown[]).push(tool);
+			});
 			continue;
 		}
 
@@ -353,7 +447,7 @@ export function toOcMessages(record: SessionRecord): OcMessage[] {
 		const usage = message.usage ?? {};
 		const assistantID = messageID(scope, `m:${ordinal}`);
 		const timing = timingFor(assistantID);
-		lastAssistant = {
+		const assistantMsg: OcMessage = {
 			id: assistantID,
 			type: "assistant",
 			agent: "build",
@@ -369,8 +463,9 @@ export function toOcMessages(record: SessionRecord): OcMessage[] {
 				...(timing?.streamed === undefined ? {} : { streamed: timing.streamed }),
 			},
 			content,
-			finish: message.stopReason === "aborted" ? "aborted" : "stop",
+			finish: finishForStopReason(message.stopReason),
 			rawFinish: message.stopReason ?? "stop",
+			...(message.stopReason === "error" ? { error: ocErrorFromMessage(message.errorMessage) } : {}),
 			cost: usage.cost?.total ?? 0,
 			tokens: {
 				input: usage.input ?? 0,
@@ -379,14 +474,15 @@ export function toOcMessages(record: SessionRecord): OcMessage[] {
 				cache: { read: usage.cacheRead ?? 0, write: usage.cacheWrite ?? 0 },
 			},
 		};
-		out.push(lastAssistant);
+		out.push(assistantMsg);
 	}
 
 	out.push({
 		id: messageID(scope, "idle"),
 		type: "idle",
 		time: { created: record.modified },
-		outcome: "succeeded",
+		outcome: record.outcome,
+		...(record.outcome === "failed" && record.lastError ? { error: record.lastError } : {}),
 	});
 	return out.reverse();
 }

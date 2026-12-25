@@ -87,7 +87,10 @@ function checkServicePid(pid: number): boolean {
 	if (!joined.includes("index.ts")) return false;
 	if (joined.includes("packages/service")) return true;
 	const self = dirname(fileURLToPath(import.meta.url)).replace(/\\/g, "/").toLowerCase();
-	if (joined.replace(/\\/g, "/").toLowerCase().includes(self)) return true;
+	const normalized = joined.replace(/\\/g, "/").toLowerCase();
+	if (normalized.includes(self)) return true;
+	// Relative invocation such as `bun src/index.ts serve` (cwd is not readable via /proc on Windows).
+	if (/(^|[\s])src\/index\.ts(?=\s|$)/.test(normalized) || /packages\/service\/src\/index\.ts/.test(normalized)) return true;
 	try {
 		return readlinkSync(`/proc/${pid}/cwd`).endsWith("/packages/service");
 	} catch {
@@ -105,17 +108,15 @@ function runningState(): ServiceState | undefined {
 	return state;
 }
 
-/** Fallback lookup for instances started outside the daemon (e.g. the old restart script). */
-function listenerPid(port: number): number | undefined {
+/** Finds the raw pid listening on a TCP port without filtering by command line. */
+function rawListenerPid(port: number): number | undefined {
 	if (process.platform === "win32") {
 		const result = spawnSync("netstat", ["-ano", "-p", "TCP"], { encoding: "utf8", windowsHide: true });
 		if (result.status !== 0) return undefined;
 		for (const line of result.stdout.split("\n")) {
-			if (!line.includes("LISTENING") || !new RegExp(`:${port}(?!\d)`).test(line)) continue;
+			if (!line.includes("LISTENING") || !new RegExp(`:${port}(?!\\d)`).test(line)) continue;
 			const match = /(\d+)\s*$/.exec(line.trim());
-			if (!match) continue;
-			const pid = Number(match[1]);
-			if (isServicePid(pid)) return pid;
+			if (match) return Number(match[1]);
 		}
 		return undefined;
 	}
@@ -124,11 +125,15 @@ function listenerPid(port: number): number | undefined {
 	for (const line of result.stdout.split("\n")) {
 		if (!line.includes(`:${port} `)) continue;
 		const match = /pid=(\d+)/.exec(line);
-		if (!match) continue;
-		const pid = Number(match[1]);
-		if (isServicePid(pid)) return pid;
+		if (match) return Number(match[1]);
 	}
 	return undefined;
+}
+
+/** Fallback lookup for instances started outside the daemon (e.g. the old restart script). */
+function listenerPid(port: number): number | undefined {
+	const pid = rawListenerPid(port);
+	return pid !== undefined && isServicePid(pid) ? pid : undefined;
 }
 
 async function probe(options: ServiceOptions, timeoutMs = 800): Promise<boolean> {
@@ -146,6 +151,34 @@ async function probe(options: ServiceOptions, timeoutMs = 800): Promise<boolean>
 	} finally {
 		clearTimeout(timer);
 	}
+}
+
+async function fetchInfo(options: ServiceOptions, timeoutMs = 1500): Promise<{ pid?: number; paths?: { tmp?: string } } | undefined> {
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	try {
+		const headers: Record<string, string> = {};
+		if (options.auth) {
+			headers.authorization = `Basic ${Buffer.from(`opencode:${options.password}`).toString("base64")}`;
+		}
+		const res = await fetch(`${serverUrls(options)[0]}/api/info`, { headers, signal: controller.signal });
+		if (!res.ok) return undefined;
+		return (await res.json()) as { pid?: number; paths?: { tmp?: string } };
+	} catch {
+		return undefined;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** True when the process is a standalone `index.ts` server, not an interactive pi host embedding the extension. */
+function isStandaloneServerProcess(pid: number): boolean {
+	const parts = cmdline(pid);
+	if (!parts) return false;
+	const normalized = parts.join(" ").replace(/\\/g, "/");
+	// A pi host launched with `-e .../src/extension/index.ts` also contains "index.ts" on its command line.
+	if (normalized.includes("extension/index.ts") || normalized.includes("cli.js")) return false;
+	return checkServicePid(pid) || /(?:^|\s)\S*(?:\/|^)src\/index\.ts(?=\s|$)/.test(normalized) || /(?:^|\s)index\.ts(?=\s|$)/.test(normalized);
 }
 
 function printRunning(options: ServiceOptions, state?: ServiceState, verb = "running"): void {
@@ -176,6 +209,14 @@ export async function startCommand(args: string[]): Promise<number> {
 			auth: existing.auth,
 		};
 		if (await probe(existingOptions)) {
+			const portConflict = hasFlagValue(args, "port") && options.port !== existing.port;
+			const hostConflict = hasFlagValue(args, "hostname") && options.hostname !== existing.hostname;
+			if (portConflict || hostConflict) {
+				console.error(
+					`pi-service is already running on ${existing.hostname}:${existing.port} (pid ${existing.pid}); run 'pi-service restart' with the new options to change them`,
+				);
+				return 1;
+			}
 			console.log(`pi-service is already running (pid ${existing.pid}) — ${signedInUrl(existingOptions)}`);
 			return 0;
 		}
@@ -187,6 +228,7 @@ export async function startCommand(args: string[]): Promise<number> {
 		return 1;
 	}
 	const script = resolve(process.argv[1] ?? "");
+	mkdirSync(dirname(SERVICE_LOG_PATH), { recursive: true });
 	const logFd = openSync(SERVICE_LOG_PATH, "a", 0o600);
 	const child = spawn(process.execPath, [script, "serve", ...args], {
 		detached: true,
@@ -213,10 +255,23 @@ export async function startCommand(args: string[]): Promise<number> {
 	return 1;
 }
 
-export async function stopCommand(_args: string[]): Promise<number> {
+export async function stopCommand(args: string[]): Promise<number> {
 	const state = runningState();
-	const options = parseArgs([]);
-	const pid = state?.pid ?? listenerPid(options.port);
+	const options = parseArgs(args);
+	let pid = state?.pid;
+	if (!pid) {
+		const candidate = rawListenerPid(options.port) ?? listenerPid(options.port);
+		if (candidate && (await probe({ ...options, hostname: options.hostname === "0.0.0.0" ? "127.0.0.1" : options.hostname }))) {
+			if (!isStandaloneServerProcess(candidate)) {
+				// Embedded in an interactive pi process: never kill the host TUI, tell the user how to stop it.
+				console.log(
+					`pi-service is running inside pi process (pid ${candidate}) — stop it with '/service stop' inside that pi session`,
+				);
+				return 1;
+			}
+			pid = candidate;
+		}
+	}
 	if (!pid) {
 		console.log("pi-service is not running");
 		return 0;
@@ -267,13 +322,14 @@ function pidCwd(pid: number): string | undefined {
 	}
 }
 
-export async function statusCommand(_args: string[]): Promise<number> {
+export async function statusCommand(args: string[]): Promise<number> {
 	const state = runningState();
-	const options = parseArgs([]);
+	const options = parseArgs(args);
 	if (!state) {
 		if (await probe(options)) {
-			const pid = listenerPid(options.port);
-			const cwd = pid ? (pidCwd(pid) ?? options.cwd) : options.cwd;
+			const info = await fetchInfo(options);
+			const pid = info?.pid ?? listenerPid(options.port) ?? rawListenerPid(options.port);
+			const cwd = info?.paths?.tmp ?? (pid ? (pidCwd(pid) ?? options.cwd) : options.cwd);
 			printRunning(
 				{ ...options, cwd },
 				pid
@@ -289,9 +345,9 @@ export async function statusCommand(_args: string[]): Promise<number> {
 	return 0;
 }
 
-export async function urlCommand(_args: string[]): Promise<number> {
+export async function urlCommand(args: string[]): Promise<number> {
 	const state = runningState();
-	const options = parseArgs([]);
+	const options = parseArgs(args);
 	if (!state && !(await probe(options))) {
 		console.error("pi-service is not running");
 		return 1;

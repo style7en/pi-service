@@ -8,7 +8,7 @@ import { connect } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { parseArgs, rememberConfig, type ServiceOptions } from "../config.ts";
+import { parseArgs, type ServiceOptions } from "../config.ts";
 import { createHttpServer, listen, signedInUrl } from "../server.ts";
 import { Service } from "../service.ts";
 
@@ -64,7 +64,8 @@ async function start(cwd: string, port?: number): Promise<string> {
 }
 
 async function doStart(cwd: string, port?: number): Promise<string> {
-	const options: ServiceOptions = { ...parseArgs([]), cwd, ...(port ? { port } : {}) };
+	// Bind loopback by default: extension sessions run without auth, so never expose them on LAN from stored daemon config.
+	const options: ServiceOptions = { ...parseArgs([]), hostname: "127.0.0.1", cwd, ...(port !== undefined ? { port } : {}) };
 	if (!(await portFree(options))) {
 		return `port ${options.hostname}:${options.port} is already answering — an external pi-service is running there`;
 	}
@@ -72,7 +73,7 @@ async function doStart(cwd: string, port?: number): Promise<string> {
 	const server = createHttpServer({ service, options, started: Date.now(), version: VERSION });
 	try {
 		await listen(server, options);
-		rememberConfig({ hostname: options.hostname, port: options.port, password: options.password });
+		// Do not call rememberConfig here: a temporary extension port must not overwrite the daemon's stored port/hostname.
 	} catch (error) {
 		service.dispose();
 		throw error;
@@ -130,11 +131,19 @@ export default function (pi: ExtensionAPI) {
 			const [sub, extra] = args.trim().split(/\s+/);
 			try {
 				switch (sub || "status") {
-					case "start": {
-						const port = extra ? Number(extra) : undefined;
-						ctx.ui.notify(await start(ctx.cwd, port), "info");
-						break;
+				case "start": {
+					let port: number | undefined;
+					if (extra !== undefined) {
+						const parsed = /^\d+$/.test(extra) ? Number(extra) : Number.NaN;
+						if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+							ctx.ui.notify(`invalid port '${extra}': expected an integer between 1 and 65535`, "warning");
+							break;
+						}
+						port = parsed;
 					}
+					ctx.ui.notify(await start(ctx.cwd, port), "info");
+					break;
+				}
 					case "stop":
 						ctx.ui.notify(await stop(), "info");
 						break;

@@ -133,6 +133,22 @@ function fsEntries(directory: string, limit = 500) {
 	return out.sort((a, b) => a.path.localeCompare(b.path));
 }
 
+function gitBranches(directory: string): string[] {
+	try {
+		const out = execFileSync("git", ["-C", directory, "branch", "--format=%(refname:short)"], {
+			encoding: "utf8",
+			windowsHide: true,
+			timeout: 5000,
+		});
+		return out
+			.split(/\r?\n/)
+			.map((line) => line.trim())
+			.filter(Boolean);
+	} catch {
+		return [];
+	}
+}
+
 function findFiles(root: string, query: string, limit = 200) {
 	const out: Array<{ path: string; type: "file" | "directory" }> = [];
 	const needle = query.toLowerCase();
@@ -343,7 +359,7 @@ export const routes: Array<{
 	{
 		method: "POST",
 		path: "/api/session/:sessionID/interrupt",
-		handle: async (ctx, params) => ({ data: await ctx.service.abort(params.sessionID) }),
+		handle: async (ctx, params) => ({ interrupted: await ctx.service.abort(params.sessionID) }),
 	},
 	{
 		method: "POST",
@@ -526,10 +542,10 @@ export const routes: Array<{
 	{
 		method: "GET",
 		path: "/api/vcs/branch",
-		handle: (ctx, _params, url) => ({
-			location: location(requestDirectory(ctx, url)),
-			data: { data: [], cursor: {} },
-		}),
+		handle: (ctx, _params, url) => {
+			const directory = requestDirectory(ctx, url);
+			return { location: location(directory), data: gitBranches(directory) };
+		},
 	},
 	{ method: "GET", path: "/api/worktree", handle: () => [] },
 	{
@@ -567,12 +583,16 @@ export const routes: Array<{
 	{
 		method: "POST",
 		path: "/api/session/:sessionID/fork",
-		handle: async (ctx, params) => {
-			const session = await ctx.service.get(params.sessionID);
-			const fork = await ctx.service.create({
-				directory: session?.location.directory ?? ctx.options.cwd,
-				title: session ? `${session.title} (fork)` : undefined,
-			});
+		handle: async (ctx, params, _url, body, _request, response) => {
+			const before = typeof body.before === "string" && body.before.length > 0 ? body.before : undefined;
+			const fork = await ctx.service.fork(params.sessionID, before);
+			if (!fork) {
+				response.writeHead(404, { "content-type": "application/json" });
+				response.end(
+					JSON.stringify({ _tag: "SessionNotFoundError", sessionID: params.sessionID, message: "session not found" }),
+				);
+				return;
+			}
 			return { data: fork };
 		},
 	},
@@ -590,7 +610,15 @@ export const routes: Array<{
 		method: "POST",
 		path: "/api/session/:sessionID/shell",
 		handle: async (ctx, params, _url, body, _request, response) => {
-			await ctx.service.shell(params.sessionID, String(body.command ?? ""));
+			if (!(await ctx.service.get(params.sessionID))) {
+				response.writeHead(404, { "content-type": "application/json" });
+				response.end(
+					JSON.stringify({ _tag: "SessionNotFoundError", sessionID: params.sessionID, message: "session not found" }),
+				);
+				return;
+			}
+			// Return 204 once execution starts; progress and result stream via session.shell.* events.
+			void ctx.service.shell(params.sessionID, String(body.command ?? "")).catch(() => {});
 			response.writeHead(204).end();
 		},
 	},

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
 	type AgentSession,
@@ -14,10 +14,14 @@ import { Hub, makeEvent } from "./hub.ts";
 import { messageID, projectID, randomID, sessionID } from "./ids.ts";
 import { recordFirstToken, recordStreamed } from "./timings.ts";
 import {
+	buildSessionRecord,
 	emptyTokens,
+	finishForStopReason,
 	listSessions,
 	type OcMessage,
 	type OcSession,
+	ocErrorFromMessage,
+	ocIdsByPiEntry,
 	readSession,
 	type SessionRecord,
 	toOcMessages,
@@ -34,6 +38,8 @@ interface LiveSession {
 	textOrdinal: number;
 	reasoningOrdinal: number;
 	running: boolean;
+	lastError?: string;
+	outcome: "succeeded" | "failed" | "interrupted";
 	unsubscribe: () => void;
 }
 
@@ -74,13 +80,32 @@ export class Service {
 	private aliases = new Map<string, string>();
 	private aliasByPath = new Map<string, string>();
 	private aliasFile = "";
+	/** Maps `${piSessionId}:${userOrdinal}` -> OpenCode inbox/prompt id (`msg_...`) so history keeps prompt ids. */
+	private promptIds = new Map<string, string>();
+	private promptIdFile = "";
 	private listCache: { at: number; list: PiSessionInfo[] } | undefined;
 
 	private constructor(options: ServiceOptions, runtime: ModelRuntime) {
 		this.options = options;
 		this.runtime = runtime;
 		this.aliasFile = join(options.agentDir, "service-sessions.json");
+		this.promptIdFile = join(options.agentDir, "service-prompt-ids.json");
 		this.loadAliases();
+		try {
+			const stored = JSON.parse(readFileSync(this.promptIdFile, "utf8")) as Record<string, string>;
+			for (const [key, id] of Object.entries(stored)) this.promptIds.set(key, id);
+		} catch {
+			// First run: no prompt id mappings yet.
+		}
+	}
+
+	private savePromptIds(): void {
+		try {
+			mkdirSync(dirname(this.promptIdFile), { recursive: true });
+			writeFileSync(this.promptIdFile, JSON.stringify(Object.fromEntries(this.promptIds), null, 1));
+		} catch {
+			// Best effort; live sessions still have in-memory mappings.
+		}
 	}
 
 	private loadAliases(): void {
@@ -138,18 +163,51 @@ export class Service {
 		this.listCache = undefined;
 	}
 
+	private liveRecord(live: LiveSession): SessionRecord {
+		const manager = live.agent.sessionManager;
+		const header = (manager.getHeader() as { id?: string; cwd?: string; timestamp?: string } | null) ?? undefined;
+		const entries = manager.getBranch();
+		const path = live.path || live.agent.sessionFile || `live:${live.id}`;
+		let modified = Date.now();
+		try {
+			if (live.path && existsSync(live.path)) modified = statSync(live.path).mtimeMs;
+		} catch {
+			// Use current time for unflushed sessions.
+		}
+		return buildSessionRecord(path, entries, header, manager.getSessionName(), live.directory, modified);
+	}
+
 	async list(): Promise<OcSession[]> {
 		const stored = await this.stored();
 		const active = new Set([...this.live.values()].filter((item) => item.running).map((item) => item.path));
 		const out: OcSession[] = [];
+		const seenIds = new Set<string>();
+		const seenPaths = new Set<string>();
 		for (const info of stored) {
-			const record = readSession(info.path, info.cwd);
+			seenPaths.add(info.path);
+			const liveEntry = [...this.live.values()].find((item) => item.path === info.path);
+			const record = liveEntry ? this.liveRecord(liveEntry) : readSession(info.path, info.cwd);
 			if (!record) continue;
 			const id = this.idFor(record.path, record.id);
-			const live = this.live.get(id);
+			const live = liveEntry ?? this.live.get(id);
+			if (live && record.id) record.id = live.agent.sessionId;
+			seenIds.add(id);
 			out.push(toOcSession(record, { id, busy: live?.running || active.has(record.path) }));
 		}
+		// Include unflushed live sessions (e.g. a session where only `!` shell commands have run).
+		for (const live of this.live.values()) {
+			if (live.path && seenPaths.has(live.path)) continue;
+			if (seenIds.has(live.id)) continue;
+			const record = this.liveRecord(live);
+			const draft = this.drafts.get(live.id);
+			const session = toOcSession(record, { id: live.id, busy: live.running });
+			if (draft) session.title = draft.title;
+			seenIds.add(live.id);
+			out.unshift(session);
+		}
 		for (const draft of this.drafts.values()) {
+			if (seenIds.has(draft.id)) continue;
+			seenIds.add(draft.id);
 			out.unshift({
 				id: draft.id,
 				projectID: projectID(draft.directory),
@@ -167,6 +225,12 @@ export class Service {
 
 	async resolve(id: string): Promise<{ path?: string; record?: SessionRecord; draft?: DraftSession }> {
 		const draft = this.drafts.get(id);
+		const live = this.live.get(id);
+		if (live) {
+			const record = this.liveRecord(live);
+			if (draft && record.title === "New session") record.title = draft.title;
+			return { path: live.path, record };
+		}
 		if (draft) return { draft };
 		const aliased = this.aliases.get(id);
 		if (aliased && existsSync(aliased)) {
@@ -183,7 +247,8 @@ export class Service {
 
 	async get(id: string): Promise<OcSession | undefined> {
 		const draft = this.drafts.get(id);
-		if (draft) {
+		const { record } = await this.resolve(id);
+		if (!record && draft) {
 			return {
 				id: draft.id,
 				projectID: projectID(draft.directory),
@@ -196,7 +261,6 @@ export class Service {
 				location: { directory: draft.directory },
 			};
 		}
-		const { record } = await this.resolve(id);
 		if (!record) return undefined;
 		const live = this.live.get(id);
 		return toOcSession(record, { id: this.idFor(record.path, record.id), busy: live?.running });
@@ -205,9 +269,9 @@ export class Service {
 	async messages(id: string): Promise<OcMessage[] | undefined> {
 		const { record } = await this.resolve(id);
 		if (!record) return undefined;
-		const messages = toOcMessages(record);
+		const messages = toOcMessages(record, (ordinal) => this.promptIds.get(`${record.id}:${ordinal}`));
 		const live = this.live.get(id);
-		if (live?.running) messages.shift();
+		if (live?.running && messages[0]?.type === "idle") messages.shift();
 		return messages;
 	}
 
@@ -263,12 +327,28 @@ export class Service {
 	}
 
 	async remove(id: string): Promise<boolean> {
+		const { record, path: resolvedPath } = await this.resolve(id);
 		const live = this.live.get(id);
 		live?.unsubscribe();
 		live?.agent.dispose();
 		this.live.delete(id);
-		if (this.drafts.delete(id)) return true;
-		const { path } = await this.resolve(id);
+		const hadDraft = this.drafts.delete(id);
+		this.aliases.delete(id);
+		if (resolvedPath && this.aliasByPath.get(resolvedPath) === id) this.aliasByPath.delete(resolvedPath);
+		this.saveAliases();
+		const piId = record?.id ?? live?.agent.sessionId;
+		if (piId) {
+			let changed = false;
+			for (const key of this.promptIds.keys()) {
+				if (key.startsWith(`${piId}:`)) {
+					this.promptIds.delete(key);
+					changed = true;
+				}
+			}
+			if (changed) this.savePromptIds();
+		}
+		if (hadDraft) return true;
+		const path = resolvedPath;
 		if (!path || !existsSync(path)) return false;
 		unlinkSync(path);
 		this.invalidate();
@@ -276,6 +356,55 @@ export class Service {
 			makeEvent({ type: "session.deleted", aggregateID: id, seq: 0, version: 2, data: { sessionID: id } }),
 		);
 		return true;
+	}
+
+	/** Forks a session's stored history (optionally truncated before an OpenCode message id). */
+	async fork(id: string, before?: string): Promise<OcSession | undefined> {
+		const { record, path } = await this.resolve(id);
+		if (!record || !path || !existsSync(path)) return undefined;
+		const sourceCwd = record.cwd || this.options.cwd;
+		const manager = SessionManager.forkFrom(path, sourceCwd, this.options.sessionDir);
+		let currentFile = manager.getSessionFile() ?? "";
+		if (before && record.entries.length > 0) {
+			const byEntry = ocIdsByPiEntry(record.entries, record.path, (ordinal) =>
+				this.promptIds.get(`${record.id}:${ordinal}`),
+			);
+			const targetEntry = record.entries.find((entry) => entry.type === "message" && byEntry.get(entry.id) === before);
+			const leafId = targetEntry?.parentId ?? record.entries[0]?.id;
+			if (targetEntry && leafId) {
+				const newFile = manager.createBranchedSession(leafId);
+				if (newFile && newFile !== currentFile && existsSync(currentFile)) {
+					try {
+						unlinkSync(currentFile);
+					} catch {
+						// Intermediate file cleanup is best effort.
+					}
+				}
+				if (newFile) currentFile = newFile;
+			}
+		}
+		const ocId = sessionID(manager.getSessionId());
+		if (currentFile) this.alias(ocId, currentFile);
+		this.invalidate();
+		const forkedRecord = currentFile && existsSync(currentFile) ? readSession(currentFile, sourceCwd) : undefined;
+		this.hub.publish(
+			makeEvent({
+				type: "session.created",
+				directory: sourceCwd,
+				aggregateID: ocId,
+				seq: 0,
+				data: {
+					sessionID: ocId,
+					slug: ocId,
+					version: "pi",
+					projectID: projectID(sourceCwd),
+					parentID: id,
+					location: { directory: sourceCwd },
+				},
+			}),
+		);
+		if (!forkedRecord) return undefined;
+		return toOcSession(forkedRecord, { id: ocId, parentID: id });
 	}
 
 	async rename(id: string, title: string): Promise<boolean> {
@@ -314,9 +443,14 @@ export class Service {
 	): Promise<{ inboxID: string; messageID: string }> {
 		const live = await this.load(id);
 		if (!live) throw new Error(`session not found: ${id}`);
-		// Honor the client-supplied inbox id so its optimistic message handoff clears on delivery.
-		const inboxID = inputID || messageID(live.path || live.id, `inbox:${Date.now()}:${Math.random()}`);
-		const userMessageID = messageID(live.path || live.id, `m:${++live.ordinal}`);
+		// OpenCode promotes a prompt by finding a message whose id equals the prompt/inbox id.
+		const inboxID = inputID && /^msg_/.test(inputID) ? inputID : messageID(live.path || live.id, `inbox:${Date.now()}:${Math.random()}`);
+		const userOrdinal = ++live.ordinal;
+		this.promptIds.set(`${live.agent.sessionId}:${userOrdinal}`, inboxID);
+		this.savePromptIds();
+		live.lastError = undefined;
+		live.outcome = "succeeded";
+		live.running = true;
 		this.drafts.delete(id);
 		this.hub.publish(
 			makeEvent({
@@ -327,7 +461,7 @@ export class Service {
 				data: {
 					inboxID,
 					sessionID: id,
-					item: { type: "user", payload: { text, files: attachments ?? [] }, delivery: "steer" },
+					item: { type: "user", id: inboxID, payload: { text, files: attachments ?? [] }, delivery: "steer" },
 				},
 			}),
 		);
@@ -352,40 +486,75 @@ export class Service {
 			...(images.length ? { images: images as never } : {}),
 			...(streaming ? { streamingBehavior: "steer" as const } : {}),
 		});
-		live.running = true;
 		void run.catch((error) => {
+			const message = String((error as Error)?.message ?? error);
+			live.lastError = message;
+			live.outcome = "failed";
+			live.running = false;
 			this.hub.publish(
 				makeEvent({
 					type: "session.execution.failed",
 					directory: live.directory,
 					aggregateID: id,
 					seq: ++live.seq,
-					data: { sessionID: id, error: String((error as Error)?.message ?? error) },
+					data: { sessionID: id, error: ocErrorFromMessage(message) },
 				}),
 			);
-			live.running = false;
 			this.invalidate();
 		});
-		return { inboxID, messageID: userMessageID };
+		return { inboxID, messageID: inboxID };
 	}
 
 	async abort(id: string): Promise<boolean> {
 		const live = this.live.get(id);
 		if (!live) return false;
+		const wasRunning = live.running || live.agent.isStreaming || live.agent.isBashRunning;
+		if (live.agent.isBashRunning) live.agent.abortBash();
 		await live.agent.abort();
-		return true;
+		if (!live.running) return wasRunning;
+		live.running = false;
+		return wasRunning;
 	}
 
-	/** Runs a bare shell command in the session, mirroring OpenCode's `!` shell messages. */
+	/**
+	 * Runs a bare shell command in the session. Emits `session.shell.started` synchronously and resolves
+	 * once bash finishes (callers may not await it to return 204 immediately like OpenCode).
+	 */
 	async shell(id: string, command: string): Promise<void> {
 		const live = await this.load(id);
 		if (!live) throw new Error(`session not found: ${id}`);
-		this.drafts.delete(id);
+		const shellID = `sh_${messageID(live.path || live.id, `sh:${Date.now()}:${Math.random()}`).slice(4)}`;
+		const started = Date.now();
+		const shellInfo = (status: string, exit?: number) => ({
+			id: shellID,
+			status,
+			command,
+			cwd: live.directory,
+			shell: process.env.SHELL ?? "sh",
+			file: "",
+			...(typeof exit === "number" ? { exit } : {}),
+			metadata: {},
+			time: { started, ...(status !== "running" ? { completed: Date.now() } : {}) },
+		});
+		this.emitFor(live, "session.shell.started", { shell: shellInfo("running") });
 		live.running = true;
+		live.lastError = undefined;
 		try {
-			await live.agent.executeBash(command);
+			const result = await live.agent.executeBash(command, undefined, { id: shellID } as never);
+			const text = result.output ?? "";
+			this.emitFor(live, "session.shell.ended", {
+				shell: shellInfo(result.cancelled ? "killed" : "exited", result.exitCode),
+				output: { output: text, cursor: text.length, size: text.length, truncated: Boolean(result.truncated) },
+			});
+		} catch (error) {
+			const text = String((error as Error)?.message ?? error);
+			this.emitFor(live, "session.shell.ended", {
+				shell: shellInfo("killed"),
+				output: { output: text, cursor: text.length, size: text.length, truncated: false },
+			});
 		} finally {
 			live.running = false;
+			if (live.path && existsSync(live.path)) this.drafts.delete(id);
 			this.invalidate();
 		}
 	}
@@ -442,6 +611,23 @@ export class Service {
 
 	defaultModelRef(): { id: string; providerID: string; variant: string } {
 		const available = this.runtime.getAvailableSnapshot();
+		// Honor Pi's configured defaultProvider/defaultModel when that model is available, not merely the first model.
+		try {
+			const settings = JSON.parse(readFileSync(join(this.options.agentDir, "settings.json"), "utf8")) as {
+				defaultProvider?: string;
+				defaultModel?: string;
+			};
+			if (settings.defaultModel) {
+				const match = available.find(
+					(m) =>
+						m.id === settings.defaultModel &&
+						(!settings.defaultProvider || m.provider === settings.defaultProvider),
+				);
+				if (match) return { id: match.id, providerID: match.provider, variant: "default" };
+			}
+		} catch {
+			// Fall back to first available model when settings cannot be read.
+		}
 		const first = available[0];
 		return first
 			? { id: first.id, providerID: first.provider, variant: "default" }
@@ -488,6 +674,7 @@ export class Service {
 			textOrdinal: 0,
 			reasoningOrdinal: 0,
 			running: false,
+			outcome: "succeeded",
 			unsubscribe: () => {},
 		};
 		if (live.path) this.alias(id, live.path);
@@ -496,21 +683,24 @@ export class Service {
 		return live;
 	}
 
+	private emitFor(live: LiveSession, type: string, data: Record<string, unknown>, version = 1): void {
+		const ephemeral = EPHEMERAL_EVENTS.has(type);
+		this.hub.publish(
+			makeEvent({
+				type,
+				directory: live.directory,
+				aggregateID: ephemeral ? undefined : live.id,
+				seq: ephemeral ? undefined : ++live.seq,
+				version,
+				data: { sessionID: live.id, ...data },
+			}),
+		);
+	}
+
 	/** Turns one Pi event into the OpenCode events the web UI understands. */
 	private translate(live: LiveSession, event: AgentSessionEvent): void {
-		const emit = (type: string, data: Record<string, unknown>, version = 1) => {
-			const ephemeral = EPHEMERAL_EVENTS.has(type);
-			this.hub.publish(
-				makeEvent({
-					type,
-					directory: live.directory,
-					aggregateID: ephemeral ? undefined : live.id,
-					seq: ephemeral ? undefined : ++live.seq,
-					version,
-					data: { sessionID: live.id, ...data },
-				}),
-			);
-		};
+		const emit = (type: string, data: Record<string, unknown>, version = 1) =>
+			this.emitFor(live, type, data, version);
 		const message = (event as { message?: { role?: string } }).message;
 
 		switch (event.type) {
@@ -675,21 +865,34 @@ export class Service {
 						cost?: { total?: number };
 					};
 					stopReason?: string;
+					errorMessage?: string;
 				};
 				const usage = full.usage ?? {};
+				const tokens = {
+					input: usage.input ?? 0,
+					output: usage.output ?? 0,
+					reasoning: usage.reasoning ?? 0,
+					cache: { read: usage.cacheRead ?? 0, write: usage.cacheWrite ?? 0 },
+				};
 				const assistantMessageID = messageID(live.path || live.id, `m:${live.ordinal}`);
+				if (full.stopReason === "error") {
+					live.lastError = full.errorMessage?.trim() || "Model request failed";
+					emit("session.step.failed", {
+						assistantMessageID,
+						error: ocErrorFromMessage(full.errorMessage),
+						rawFinish: full.stopReason,
+						cost: usage.cost?.total ?? 0,
+						tokens,
+					});
+					return;
+				}
 				recordStreamed(assistantMessageID);
 				emit("session.step.streamed", { assistantMessageID });
 				emit("session.step.ended", {
 					assistantMessageID,
-					finish: full.stopReason === "toolUse" ? "tool-calls" : "stop",
+					finish: finishForStopReason(full.stopReason),
 					rawFinish: full.stopReason ?? "stop",
-					tokens: {
-						input: usage.input ?? 0,
-						output: usage.output ?? 0,
-						reasoning: usage.reasoning ?? 0,
-						cache: { read: usage.cacheRead ?? 0, write: usage.cacheWrite ?? 0 },
-					},
+					tokens,
 					cost: usage.cost?.total ?? 0,
 				});
 				return;
@@ -697,10 +900,11 @@ export class Service {
 			case "agent_settled": {
 				const aborted = (event as unknown as { aborted?: boolean }).aborted;
 				live.running = false;
-				emit(
-					aborted ? "session.execution.interrupted" : "session.execution.succeeded",
-					aborted ? { reason: "user" } : {},
-				);
+				live.outcome = aborted ? "interrupted" : live.lastError ? "failed" : "succeeded";
+				if (aborted) emit("session.execution.interrupted", { reason: "user" });
+				else if (live.lastError)
+					emit("session.execution.failed", { error: ocErrorFromMessage(live.lastError) });
+				else emit("session.execution.succeeded", {});
 				this.invalidate();
 				return;
 			}
