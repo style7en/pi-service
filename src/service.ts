@@ -84,19 +84,96 @@ export class Service {
 	private promptIds = new Map<string, string>();
 	private promptIdFile = "";
 	private listCache: { at: number; list: PiSessionInfo[] } | undefined;
+	private listPending: Promise<PiSessionInfo[]> | undefined;
+	/** Project directories derived from session cwds, persisted so /api/project never blocks on a full session scan. */
+	private projectCache: Map<string, number> | undefined;
+	private projectFile = "";
+	private projectRefresh: Promise<void> | undefined;
+	private projectRefreshAt = 0;
 
 	private constructor(options: ServiceOptions, runtime: ModelRuntime) {
 		this.options = options;
 		this.runtime = runtime;
 		this.aliasFile = join(options.agentDir, "service-sessions.json");
 		this.promptIdFile = join(options.agentDir, "service-prompt-ids.json");
+		this.projectFile = join(options.agentDir, "service-projects.json");
 		this.loadAliases();
+		this.loadProjects();
 		try {
 			const stored = JSON.parse(readFileSync(this.promptIdFile, "utf8")) as Record<string, string>;
 			for (const [key, id] of Object.entries(stored)) this.promptIds.set(key, id);
 		} catch {
 			// First run: no prompt id mappings yet.
 		}
+	}
+
+	private loadProjects(): void {
+		try {
+			const stored = JSON.parse(readFileSync(this.projectFile, "utf8")) as Record<string, number>;
+			const map = new Map<string, number>();
+			for (const [directory, active] of Object.entries(stored)) {
+				if (directory) map.set(directory, Number(active) || 0);
+			}
+			if (map.size) this.projectCache = map;
+		} catch {
+			// First run: project directories are derived from sessions on first request.
+		}
+	}
+
+	private saveProjects(): void {
+		if (!this.projectCache) return;
+		try {
+			mkdirSync(dirname(this.projectFile), { recursive: true });
+			writeFileSync(this.projectFile, JSON.stringify(Object.fromEntries(this.projectCache), null, 1));
+		} catch {
+			// Best effort; the in-memory cache still serves the current process.
+		}
+	}
+
+	/** Derive project directories from stored/live/draft sessions without reading full session files. */
+	private async refreshProjects(): Promise<void> {
+		if (this.projectRefresh) return this.projectRefresh;
+		if (this.projectRefreshAt && Date.now() - this.projectRefreshAt < LIST_TTL_MS) return;
+		const task = (async () => {
+			try {
+				const map = new Map<string, number>();
+				for (const info of await this.stored()) {
+					const directory = info.cwd;
+					if (!directory) continue;
+					const active = info.modified?.getTime?.() ?? 0;
+					map.set(directory, Math.max(map.get(directory) ?? 0, active));
+				}
+				for (const live of this.live.values()) {
+					if (!live.directory) continue;
+					map.set(live.directory, Math.max(map.get(live.directory) ?? 0, Date.now()));
+				}
+				for (const draft of this.drafts.values()) {
+					if (!draft.directory) continue;
+					map.set(draft.directory, Math.max(map.get(draft.directory) ?? 0, draft.created));
+				}
+				this.projectCache = map;
+				this.projectRefreshAt = Date.now();
+				this.saveProjects();
+			} finally {
+				this.projectRefresh = undefined;
+			}
+		})();
+		this.projectRefresh = task;
+		return task;
+	}
+
+	/**
+	 * Project directories for the UI. Served from cache (memory or the persisted snapshot) so
+	 * the new-session page does not flash its empty state while sessions are being scanned;
+	 * a background refresh keeps the list current.
+	 */
+	async projectDirectories(): Promise<Map<string, number>> {
+		if (this.projectCache) {
+			void this.refreshProjects().catch(() => undefined);
+			return new Map(this.projectCache);
+		}
+		await this.refreshProjects().catch(() => undefined);
+		return new Map(this.projectCache ?? new Map());
 	}
 
 	private savePromptIds(): void {
@@ -147,20 +224,34 @@ export class Service {
 			agentDir: options.agentDir,
 			...(options.sessionDir ? { sessionDir: options.sessionDir } : {}),
 		} as never).catch(() => undefined);
-		return new Service(options, (runtime ?? (await ModelRuntime.create())) as ModelRuntime);
+		const service = new Service(options, (runtime ?? (await ModelRuntime.create())) as ModelRuntime);
+		// Warm the persisted project directory snapshot in the background so the UI never waits on the first scan.
+		void service.refreshProjects().catch(() => undefined);
+		return service;
 	}
 
 	// ---------------------------------------------------------------- sessions
 
 	async stored(): Promise<PiSessionInfo[]> {
 		if (this.listCache && Date.now() - this.listCache.at < LIST_TTL_MS) return this.listCache.list;
-		const list = await listSessions(this.options.sessionDir);
-		this.listCache = { at: Date.now(), list };
-		return list;
+		if (this.listPending) return this.listPending;
+		this.listPending = listSessions(this.options.sessionDir).then(
+			(list) => {
+				this.listCache = { at: Date.now(), list };
+				this.listPending = undefined;
+				return list;
+			},
+			(error) => {
+				this.listPending = undefined;
+				throw error;
+			},
+		);
+		return this.listPending;
 	}
 
 	private invalidate(): void {
 		this.listCache = undefined;
+		this.projectRefreshAt = 0;
 	}
 
 	private liveRecord(live: LiveSession): SessionRecord {

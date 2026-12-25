@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import type { Dirent } from "node:fs";
 import { createReadStream, existsSync, readdirSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import type { ServiceOptions } from "./config.ts";
 import { projectID } from "./ids.ts";
 import type { Service } from "./service.ts";
@@ -120,12 +120,13 @@ function providerItems(service: Service) {
 	}));
 }
 
-function fsEntries(directory: string, limit = 500) {
+function fsEntries(baseDir: string, target: string, limit = 500) {
 	const out: Array<{ path: string; type: "file" | "directory" }> = [];
-	for (const entry of readdirSync(directory, { withFileTypes: true })) {
+	for (const entry of readdirSync(target, { withFileTypes: true })) {
 		if (entry.name.startsWith(".git") || entry.name === "node_modules") continue;
+		// Contract: entry paths stay relative to the requested location (`location.directory`), not `path`.
 		out.push({
-			path: relative(directory, join(directory, entry.name)) || entry.name,
+			path: relative(baseDir, join(target, entry.name)).replaceAll("\\", "/") || entry.name,
 			type: entry.isDirectory() ? "directory" : "file",
 		});
 		if (out.length >= limit) break;
@@ -401,16 +402,12 @@ export const routes: Array<{
 		method: "GET",
 		path: "/api/project",
 		handle: async (ctx) => {
-			const seen = new Map<string, number>();
-			for (const session of await ctx.service.list()) {
-				const directory = session.location.directory;
-				if (!directory) continue;
-				seen.set(directory, Math.max(seen.get(directory) ?? 0, session.time.updated));
-			}
+			const seen = await ctx.service.projectDirectories();
 			if (!seen.size) seen.set(ctx.options.cwd, now());
 			return [...seen.entries()].map(([directory, active]) => ({
 				id: projectID(directory),
 				canonical: directory,
+				name: basename(directory) || directory,
 				time: { created: active, updated: active, active },
 				sandboxes: [],
 			}));
@@ -423,7 +420,7 @@ export const routes: Array<{
 			const directory = requestDirectory(ctx, url);
 			return {
 				directory,
-				project: { id: projectID(directory), directory, canonical: directory },
+				project: { id: projectID(directory), directory, canonical: directory, name: basename(directory) || directory },
 			};
 		},
 	},
@@ -700,13 +697,20 @@ export const routes: Array<{
 	{
 		method: "GET",
 		path: "/api/fs/list",
-		handle: (ctx, _params, url) => {
-			const directory = url.searchParams.get("path") || ctx.options.cwd;
-			const target = resolve(directory);
-			return {
-				location: location(requestDirectory(ctx, url)),
-				data: existsSync(target) && statSync(target).isDirectory() ? fsEntries(target) : [],
-			};
+		handle: (ctx, _params, url, _body, _request, response) => {
+			const base = resolve(requestDirectory(ctx, url));
+			const rawPath = url.searchParams.get("path");
+			const target = !rawPath ? base : isAbsolute(rawPath) ? resolve(rawPath) : resolve(base, rawPath);
+			try {
+				if (existsSync(target) && statSync(target).isDirectory()) {
+					return { location: location(base), data: fsEntries(base, target) };
+				}
+			} catch {
+				// Unreadable directories (EPERM/EACCES) or broken symlinks fall through to 404.
+			}
+			response.writeHead(404, { "content-type": "application/json" });
+			response.end(JSON.stringify({ _tag: "FileNotFoundError", message: `directory not readable: ${target}` }));
+			return undefined;
 		},
 	},
 	{

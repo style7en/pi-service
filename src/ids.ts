@@ -24,7 +24,14 @@ export function messageID(scope: string, key: string | number): string {
 
 /** OpenCode derives a project id from the canonical directory; a hash is enough for the UI. */
 export function projectID(directory: string): string {
-	return sha1(directory);
+	// Normalize Windows separators, trailing slashes, and drive-letter case so the
+	// same directory yields one id across /api/project (session paths) and
+	// /api/location (query paths), which may use / or \ interchangeably.
+	const normalized = directory
+		.replace(/\\/g, "/")
+		.replace(/\/+$/, "")
+		.replace(/^([a-z]):/i, (_, drive: string) => `${drive.toLowerCase()}:`);
+	return sha1(normalized);
 }
 
 let counter = 0;
