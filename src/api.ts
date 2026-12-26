@@ -825,9 +825,12 @@ export const routes: Array<{
 	{
 		method: "GET",
 		path: "/api/fs/read/*",
-		handle: (_ctx, _params, url, _body, _request, response) => {
+		handle: (ctx, _params, url, _body, _request, response) => {
 			const raw = url.pathname.slice("/api/fs/read/".length);
-			const target = resolve(decodeURIComponent(raw));
+			const decoded = decodeURIComponent(raw);
+			// Relative paths are session-relative: resolve against the request location, not the daemon cwd.
+			const base = resolve(requestDirectory(ctx, url));
+			const target = isAbsolute(decoded) ? resolve(decoded) : resolve(base, decoded);
 			if (!existsSync(target) || !statSync(target).isFile()) {
 				response.writeHead(404, { "content-type": "application/json" });
 				response.end(JSON.stringify({ _tag: "FileNotFoundError", path: target, message: "file not found" }));
